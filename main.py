@@ -14,9 +14,9 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 from werkzeug.serving import make_server
 
-import proxies as PX
-import store as DB
-from shopify import CREDIT, ShopifyChecker, mask, parse_card
+import db as DB
+import px as PX
+from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
@@ -45,8 +45,9 @@ def health():
     return jsonify(status="ok", credit=CREDIT, uptime=round(time.time() - STARTED))
 
 
-threading.Thread(target=lambda: make_server("0.0.0.0", int(os.getenv("PORT", "8080")), app)
-                 .serve_forever(), daemon=True).start()
+threading.Thread(
+    target=lambda: make_server("0.0.0.0", int(os.getenv("PORT", "8080")), app).serve_forever(),
+    daemon=True).start()
 
 
 def is_admin(uid):
@@ -65,10 +66,6 @@ def kb_main():
         [InlineKeyboardButton("📢 القناة", url=CHANNEL_URL),
          InlineKeyboardButton("🔑 تفعيل مفتاح", callback_data="redeem")],
     ])
-
-
-def kb_back():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="home")]])
 
 
 def kb_cancel():
@@ -101,8 +98,7 @@ def quota_line(u):
     eff = DB.effective(u)
     if eff["plan"] == "pro":
         return f"♾️ مفتوح · <code>{html.escape(eff['key'])}</code>"
-    r = DB.remaining(u)
-    return f"🎁 مجاني · متبقي اليوم: <b>{r}</b>/{DB.FREE_DAILY}"
+    return f"🎁 مجاني · متبقي اليوم: <b>{DB.remaining(u)}</b>/{DB.FREE_DAILY}"
 
 
 # ---------------- basic ----------------
@@ -159,13 +155,12 @@ def px_text(u):
 
 async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
-    args = ctx.args
-    if not args:
+    if not ctx.args:
         return await update.message.reply_text(px_text(u), parse_mode=ParseMode.HTML,
                                                reply_markup=kb_proxy())
-    if args[0] == "add" and len(args) > 1:
-        return await px_add_lines(update, u, args[1:])
-    if args[0] == "clear":
+    if ctx.args[0] == "add" and len(ctx.args) > 1:
+        return await px_add_lines(update, u, ctx.args[1:])
+    if ctx.args[0] == "clear":
         DB.clear_proxies(u["tg_id"])
         return await update.message.reply_text("🗑 تم الحذف.", reply_markup=kb_proxy())
     await update.message.reply_text(px_text(u), parse_mode=ParseMode.HTML, reply_markup=kb_proxy())
@@ -176,9 +171,7 @@ async def px_add_lines(update, u, lines):
     room = MAX_PROXIES - DB.count_proxies(tg)
     if room <= 0:
         return await update.message.reply_text(f"❌ وصلت الحد {MAX_PROXIES}.")
-    parsed = []
-    bad = 0
-    seen = set()
+    parsed, seen, bad = [], set(), 0
     for l in lines:
         p = PX.parse(l)
         if not p or p["url"] in seen:
@@ -211,9 +204,9 @@ async def px_test(update, u):
     items = [{"raw": r["raw"], "host": r["host"], "port": r["port"], "url": r["url"]} for r in rows]
     res = await PX.validate_many(items)
     good = sum(1 for _, r in res if r["ok"])
-    for (r, out) in res:
-        row = next(x for x in rows if x["url"] == r["url"])
-        DB.report_proxy(row["id"], out["ok"])
+    by_url = {r["url"]: r["id"] for r in rows}
+    for p, out in res:
+        DB.report_proxy(by_url[p["url"]], out["ok"])
     await msg.edit_text(f"📊 صالح: <b>{good}</b> · ميت: <b>{len(rows) - good}</b>",
                         parse_mode=ParseMode.HTML, reply_markup=kb_proxy())
 
@@ -221,6 +214,9 @@ async def px_test(update, u):
 # ---------------- check ----------------
 ICONS = {"CHARGED": "✅", "LIVE": "⚡", "3DS": "🔐", "DECLINED": "❌",
          "UNKNOWN": "⚠️", "ERROR": "🛠"}
+
+NET_ERRORS = ("Timeout", "ConnectError", "ProxyError", "ReadError",
+              "RemoteProtocolError", "مهلة", "ConnectTimeout")
 
 
 def rtext(r):
@@ -241,13 +237,25 @@ async def do_check(card, site, mode, tg):
     if not p:
         return {"status": "ERROR", "message": "صيغة غير صالحة", "card": mask(card),
                 "site": site, "elapsed": 0, "proxy": "-"}
+
     rows = DB.proxies_of(tg)
-    px = PX.POOL.next(tg, rows)
-    async with SEM:
-        r = await CHECKER.check(site, *p, mode=mode, proxy=px["url"] if px else None, log=log.info)
-    if px:
-        DB.report_proxy(px["id"], r["status"] not in ("ERROR",))
-    return r
+    tries = min(2, len(rows)) if rows else 1
+    last = None
+
+    for i in range(tries):
+        px = PX.POOL.next(tg, rows)
+        async with SEM:
+            r = await CHECKER.check(site, *p, mode=mode,
+                                    proxy=px["url"] if px else None, log=log.info)
+        if px:
+            net_fail = r["status"] == "ERROR" and any(e in (r.get("message") or "")
+                                                      for e in NET_ERRORS)
+            DB.report_proxy(px["id"], not net_fail)
+            last = r
+            if net_fail and i < tries - 1:
+                continue
+        return r
+    return last
 
 
 def cool(uid):
@@ -282,7 +290,8 @@ async def run_single(update, u, site, card, mode):
                                             parse_mode=ParseMode.HTML)
         r = await do_check(card, site, mode, u["tg_id"])
         DB.add_usage(u["tg_id"], 1)
-        await m.edit_text(rtext(r) + f"\n🌐 {html.escape(site)}\n\n{quota_line(DB.get_user(u['tg_id']))}",
+        await m.edit_text(rtext(r) + f"\n🌐 {html.escape(site)}\n\n"
+                          f"{quota_line(DB.get_user(u['tg_id']))}",
                           parse_mode=ParseMode.HTML, reply_markup=kb_main(),
                           disable_web_page_preview=True)
     finally:
@@ -407,8 +416,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     u = DB.sync_user(q.from_user)
-    d = q.data
-    tg = u["tg_id"]
+    d, tg = q.data, q.from_user.id
 
     if d == "home":
         STATE.pop(tg, None)
@@ -418,9 +426,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         STATE.pop(tg, None)
         return await q.edit_message_text("تم الإلغاء.", reply_markup=kb_main())
     if d == "me":
-        eff = DB.effective(u)
         return await q.edit_message_text(
-            f"👤 الخطة: <b>{eff['plan']}</b>\n{quota_line(u)}",
+            f"👤 الخطة: <b>{DB.effective(u)['plan']}</b>\n{quota_line(u)}",
             parse_mode=ParseMode.HTML, reply_markup=kb_main())
     if d == "redeem":
         STATE[tg] = {"step": "redeem"}
@@ -430,7 +437,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "px_add":
         STATE[tg] = {"step": "px_add"}
         return await q.edit_message_text(
-            "أرسل بروكسي بصيغة <code>host:port</code> أو <code>host:port:user:pass</code>\n"
+            "أرسل بروكسي <code>host:port</code> أو <code>host:port:user:pass</code>\n"
             "أو عدة أسطر دفعة واحدة.", parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
     if d == "px_file":
         STATE[tg] = {"step": "px_file"}
@@ -498,7 +505,6 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⏳ مشغول.")
     if not st or st["step"] not in ("file", "px_file"):
         return await update.message.reply_text("ابدأ من /mchk أو /proxy.")
-
     if not (doc.file_name or "").lower().endswith((".txt", ".csv")):
         return await update.message.reply_text("❌ ملف .txt فقط")
     if doc.file_size and doc.file_size > 5 * 1024 * 1024:
@@ -531,14 +537,12 @@ async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     a = ctx.args
     if not a or a[0] not in DB.DURATIONS:
-        return await update.message.reply_text("مثال: /genkey 30d 5\nالمدد: " +
-                                               " ".join(DB.DURATIONS))
-    label = a[0]
+        return await update.message.reply_text("مثال: /genkey 30d 5\nالمدد: " + " ".join(DB.DURATIONS))
     count = min(int(a[1]), 50) if len(a) > 1 and a[1].isdigit() else 1
     dev = int(a[2]) if len(a) > 2 and a[2].isdigit() else None
-    codes = DB.new_keys(label, count, update.effective_user.id, dev)
+    codes = DB.new_keys(a[0], count, update.effective_user.id, dev)
     await update.message.reply_text(
-        f"✅ <b>{len(codes)}</b> مفتاح · {label}\n\n" +
+        f"✅ <b>{len(codes)}</b> مفتاح · {a[0]}\n\n" +
         "\n".join(f"<code>{c}</code>" for c in codes),
         parse_mode=ParseMode.HTML)
 
@@ -594,18 +598,18 @@ async def on_err(update, ctx):
 def main():
     DB.init()
     log.info("db ready · admins=%s", ADMINS)
-    app_ = Application.builder().token(TOKEN).build()
+    a = Application.builder().token(TOKEN).build()
     for name, fn in [("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
                      ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
                      ("channel", channel), ("ping", ping), ("cancel", cancel),
                      ("admin", admin), ("genkey", genkey), ("keys", keys_cmd),
                      ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast)]:
-        app_.add_handler(CommandHandler(name, fn))
-    app_.add_handler(CallbackQueryHandler(on_button))
-    app_.add_handler(MessageHandler(filters.Document.ALL, on_doc))
-    app_.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app_.add_error_handler(on_err)
-    app_.run_polling(drop_pending_updates=True)
+        a.add_handler(CommandHandler(name, fn))
+    a.add_handler(CallbackQueryHandler(on_button))
+    a.add_handler(MessageHandler(filters.Document.ALL, on_doc))
+    a.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    a.add_error_handler(on_err)
+    a.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
