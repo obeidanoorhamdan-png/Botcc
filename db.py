@@ -190,7 +190,6 @@ def find_key(code):
     k = q1("SELECT * FROM keys WHERE code=?", (code,))
     if k:
         return k
-    # بحث بديل: تجاهل الشرطات
     target = code.replace("-", "")
     for row in q("SELECT * FROM keys"):
         if row["code"].replace("-", "").upper() == target:
@@ -278,9 +277,14 @@ def all_users():
 
 # ---------------- proxies ----------------
 def add_proxy(tg_id, raw, url, host, port, latency):
-    q("""INSERT OR REPLACE INTO proxies(tg_id,raw,url,host,port,latency,added_at,checked_at,streak)
-         VALUES(?,?,?,?,?,?,?,?,0)""",
-      (tg_id, raw, url, host, port, latency, time.time(), time.time()))
+    """يضيف أو يحدّث بروكسي (UNIQUE على tg_id+url)."""
+    q("""INSERT INTO proxies(tg_id,raw,url,host,port,latency,added_at,checked_at,streak,disabled)
+         VALUES(?,?,?,?,?,?,?,?,0,0)
+         ON CONFLICT(tg_id,url) DO UPDATE SET
+           latency=excluded.latency, checked_at=excluded.checked_at,
+           disabled=0, streak=0""",
+      (tg_id, raw, url, host, int(port), int(latency or 0),
+       time.time(), time.time()))
 
 
 def proxies_of(tg_id, only_ok=True):
