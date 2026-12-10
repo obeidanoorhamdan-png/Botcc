@@ -1,9 +1,7 @@
 """engine.py — واجهة متوافقة مع main.py حول ShopifyAuto الأصلي.
-يحافظ على منطق Shopify الأصلي بالكامل مع إضافة:
-  - CREDIT (نص)
-  - parse_card (تطبيع صيغ متعددة)
-  - mask (إخفاء البطاقة)
-  - ShopifyChecker (واجهة async check تُرجع dict موحد)
+- parse_card: يقبل كل التنسيقات ويُرجع tuple (num, mm, yy, cvv)
+- mask, CREDIT: للعرض
+- ShopifyChecker: واجهة async check تُرجع dict موحد
 """
 import asyncio
 import json
@@ -14,7 +12,6 @@ import time
 from urllib.parse import urlparse
 
 import httpx
-from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
 
 try:
@@ -25,6 +22,7 @@ except AttributeError:
 
 CREDIT = "Eng Obeida Hamdan © 2024"
 
+
 # ─────────────────────────── مساعدات ───────────────────────────
 def mask(card: str) -> str:
     """4242424242424242 → 4242****4242"""
@@ -34,37 +32,89 @@ def mask(card: str) -> str:
     return f"{s[:4]}****{s[-4:]}"
 
 
-def parse_card(raw: str):
-    """يقبل عدة صيغ ويرجع tuple (num, mm, yy, cvv) أو None.
+# أنماط البطاقات (لاكتشاف النوع — لا يؤثر على parse_card)
+CARD_PATTERNS = {
+    "visa":       (r"^4", 13, 19),
+    "mastercard": (r"^(5[1-5]|2[2-7])", 16, 16),
+    "amex":       (r"^3[47]", 15, 15),
+    "discover":   (r"^6(?:011|5)", 16, 19),
+    "jcb":        (r"^35", 16, 19),
+    "diners":     (r"^3(?:0[0-5]|[68])", 14, 16),
+    "maestro":    (r"^(50|5[6-9]|6[0-9])", 12, 19),
+    "unionpay":   (r"^62", 16, 19),
+}
+
+
+def detect_brand(num: str) -> str:
+    for brand, (pattern, _, _) in CARD_PATTERNS.items():
+        if re.match(pattern, num):
+            return brand
+    return "unknown"
+
+
+def luhn_check(num: str) -> bool:
+    digits = [int(d) for d in num]
+    odd = digits[-1::-2]
+    even = digits[-2::-2]
+    total = sum(odd) + sum(sum(divmod(d * 2, 10)) for d in even)
+    return total % 10 == 0
+
+
+def parse_card(raw):
+    """يقبل جميع التنسيقات ويرجع tuple (num, mm, yy, cvv) أو None.
+
     صيغ مدعومة:
-      5182243408966856|08|2030|960
-      5182243408966856|08|30|960
-      5182243408966856 08 30 960
-      5182243408966856,08,30,960
-      5182243408966856/08/30/960
+      5143773204700362|04|2030|340
+      5143773204700909|01|30|480
+      5143773204700362 04 2030 340
+      5143773204700362,04,30,480
+      5143773204700362/04/2030/340
+      5143773204700362:04:30:340
+      5143 7732 0470 0362|04|30|340   (مسافات داخل الرقم)
+      5143773204700362|4|2030|340     (شهر رقم واحد → 04)
     """
     if not raw:
         return None
     s = str(raw).strip()
-    s = re.sub(r"[\s,;:/]+", "|", s)
-    parts = [p for p in s.split("|") if p]
+    if not s or s.startswith("#"):
+        return None
+
+    # توحيد كل الفواصل إلى |
+    s = re.sub(r"[\s,;:/|\\\-]+", "|", s)
+    parts = [p.strip() for p in s.split("|") if p.strip()]
     if len(parts) < 4:
         return None
+
     num, mm, yy, cvv = parts[0], parts[1], parts[2], parts[3]
+
+    # الرقم
     num = re.sub(r"\D", "", num)
-    if len(num) < 13 or len(num) > 19:
+    if not num.isdigit() or not 13 <= len(num) <= 19:
         return None
-    if not mm.isdigit() or not 1 <= int(mm) <= 12:
+
+    # الشهر
+    if not mm.isdigit():
         return None
-    mm = mm.zfill(2)
+    m = int(mm)
+    if not 1 <= m <= 12:
+        return None
+    mm = f"{m:02d}"
+
+    # السنة
     if not yy.isdigit():
         return None
     if len(yy) == 4:
         yy = yy[2:]
-    if len(yy) != 2:
+    elif len(yy) == 1:
+        yy = "0" + yy
+    elif len(yy) != 2:
         return None
-    if not cvv.isdigit() or len(cvv) not in (3, 4):
+
+    # CVV
+    cvv = re.sub(r"\D", "", cvv)
+    if len(cvv) not in (3, 4):
         return None
+
     return (num, mm, yy, cvv)
 
 
@@ -117,15 +167,6 @@ class ShopifyAuto:
 class ShopifyChecker:
     """واجهة موحدة تُرجع dict: {status, card, message, price, order, elapsed, proxy}."""
 
-    STATUS_MAP = {
-        "charged": "CHARGED",
-        "live": "LIVE",
-        "3ds": "3DS",
-        "declined": "DECLINED",
-        "error": "ERROR",
-        "unknown": "UNKNOWN",
-    }
-
     async def check(self, site, cc, mm, yy, cvv, mode="charge", proxy=None, log=None):
         t0 = time.time()
         card_str = f"{cc}|{mm}|{yy}|{cvv}"
@@ -151,7 +192,6 @@ class ShopifyChecker:
         try:
             shop = ShopifyAuto()
 
-            # ─── إعدادات الاتصال ───
             client_kwargs = dict(
                 follow_redirects=True,
                 timeout=30.0,
