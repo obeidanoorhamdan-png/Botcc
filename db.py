@@ -44,7 +44,8 @@ def _con():
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
-    c.execute("PRAGMA busy_timeout=10000")
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA foreign_keys=ON")
     return c
 
 
@@ -59,10 +60,12 @@ def init():
 def q(sql, args=()):
     with LOCK:
         c = _con()
-        cur = c.execute(sql, args)
-        c.commit()
-        rows = [dict(r) for r in cur.fetchall()] if cur.description else []
-        c.close()
+        try:
+            cur = c.execute(sql, args)
+            c.commit()
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+        finally:
+            c.close()
         return rows
 
 
@@ -73,6 +76,18 @@ def q1(sql, args=()):
 
 def today():
     return time.strftime("%Y-%m-%d")
+
+
+def _norm_code(code):
+    """تطبيع الكود: إزالة الفراغات/الاقتباسات، توحيد الحالة، تنظيف الشرطات."""
+    if not code:
+        return ""
+    s = str(code).strip().upper()
+    s = s.replace(" ", "").replace("_", "-").replace("—", "-")
+    s = "".join(ch for ch in s if ch.isalnum() or ch == "-")
+    while "--" in s:
+        s = s.replace("--", "-")
+    return s.strip("-")
 
 
 # ---------------- users ----------------
@@ -167,42 +182,79 @@ def get_key(code):
     return q1("SELECT * FROM keys WHERE code=?", (code,))
 
 
+def find_key(code):
+    """يبحث عن المفتاح مع تطبيع، أو بدون شرطات كبديل."""
+    code = _norm_code(code)
+    if not code:
+        return None
+    k = q1("SELECT * FROM keys WHERE code=?", (code,))
+    if k:
+        return k
+    # بحث بديل: تجاهل الشرطات
+    target = code.replace("-", "")
+    for row in q("SELECT * FROM keys"):
+        if row["code"].replace("-", "").upper() == target:
+            return row
+    return None
+
+
 def revoke_key(code):
-    q("UPDATE keys SET revoked=1 WHERE code=?", (code,))
-    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (code,))
+    k = find_key(code)
+    if not k:
+        return False
+    q("UPDATE keys SET revoked=1 WHERE code=?", (k["code"],))
+    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (k["code"],))
+    return True
 
 
 def devices_of(code):
-    return q("SELECT * FROM devices WHERE key=? ORDER BY added_at", (code,))
+    k = find_key(code)
+    if not k:
+        return []
+    return q("SELECT * FROM devices WHERE key=? ORDER BY added_at", (k["code"],))
 
 
 def redeem(tg_id, code):
-    code = (code or "").strip().upper()
-    k = get_key(code)
+    """يفعّل المفتاح. يرجع (ok: bool, message: str) برسالة HTML جاهزة."""
+    k = find_key(code)
     if not k:
         return False, "❌ المفتاح غير موجود."
     if k["revoked"]:
         return False, "🚫 المفتاح ملغى."
     if (k["expires_at"] or 0) < time.time():
         return False, "⌛️ المفتاح منتهي."
-    devs = devices_of(code)
-    if tg_id in [d["tg_id"] for d in devs]:
+
+    key_code = k["code"]
+    devs = q("SELECT * FROM devices WHERE key=?", (key_code,))
+    ids = [d["tg_id"] for d in devs]
+
+    if tg_id in ids:
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
-          (code, k["max_devices"], tg_id))
-        return True, "✅ المفتاح مفعّل على حسابك بالفعل."
+          (key_code, k["max_devices"], tg_id))
+        return True, (f"✅ <b>المفتاح مفعّل بالفعل</b>\n"
+                      f"🔑 <code>{key_code}</code>")
+
     if len(devs) >= k["max_devices"]:
         return False, f"🔒 المفتاح مستهلك ({len(devs)}/{k['max_devices']} جهاز)."
+
     with LOCK:
         q("INSERT OR REPLACE INTO devices(key,tg_id,label,added_at) VALUES(?,?,?,?)",
-          (code, tg_id, str(tg_id), time.time()))
+          (key_code, tg_id, str(tg_id), time.time()))
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
-          (code, k["max_devices"], tg_id))
-    return True, f"✅ تم التفعيل — {k['label']} · {len(devs) + 1}/{k['max_devices']} جهاز."
+          (key_code, k["max_devices"], tg_id))
+
+    return True, (f"✅ <b>تم التفعيل</b>\n"
+                  f"🔑 <code>{key_code}</code>\n"
+                  f"📦 {k['label']} · {len(devs) + 1}/{k['max_devices']} جهاز")
 
 
 def reset_devices(code):
-    q("DELETE FROM devices WHERE key=?", (code,))
-    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (code,))
+    k = find_key(code)
+    if not k:
+        return False
+    q("DELETE FROM devices WHERE key=?", (k["code"],))
+    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (k["code"],))
+    return True
 
 
 def list_keys(limit=30):
