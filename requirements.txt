@@ -6,3 +6,4 @@ httpx[socks]
 requests
 beautifulsoup4
 urllib3
+fake-useragent
