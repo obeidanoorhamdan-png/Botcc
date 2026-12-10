@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: shopify-chk-bot
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: BOT_TOKEN
+        sync: false
+      - key: CHANNEL_URL
+        sync: false
+      - key: CHANNEL_NAME
+        sync: false
+      - key: MAX_CONCURRENT
+        value: "3"
+      - key: COOLDOWN
+        value: "15"
