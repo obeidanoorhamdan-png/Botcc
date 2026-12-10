@@ -1,4 +1,4 @@
-python-telegram-bot==21.6
-httpx==0.27.2
-fake-useragent==1.5.1
-flask==3.0.3
+python-telegram-bot
+httpx
+fake-useragent
+flask
