@@ -1,22 +1,36 @@
 services:
   - type: web
-    name: shopify-chk-bot
+    name: obeida-chk-bot
     runtime: python
     plan: free
     region: frankfurt
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py
     healthCheckPath: /health
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: DB_PATH
+        value: /var/data/data.db
       - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
         sync: false
       - key: CHANNEL_URL
         sync: false
       - key: CHANNEL_NAME
         sync: false
+      - key: FREE_DAILY
+        value: "1000"
       - key: MAX_CONCURRENT
         value: "3"
+      - key: MAX_CARDS
+        value: "50"
+      - key: MAX_PROXIES
+        value: "200"
       - key: COOLDOWN
-        value: "15"
+        value: "10"
