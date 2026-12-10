@@ -17,7 +17,7 @@ from werkzeug.serving import make_server
 import db as DB
 import px as PX
 import scraper as SCRAPER
-from engine_api import CREDIT, ShopifyChecker, mask, parse_card
+from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
