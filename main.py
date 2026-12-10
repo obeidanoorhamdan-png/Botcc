@@ -1,10 +1,9 @@
+"""بوت فحص بطاقات شوبيفاي — نسخة متوافقة مع db.py و px.py."""
 import asyncio
 import html
 import io
 import logging
 import os
-import re
-import threading
 import time
 
 from flask import Flask, jsonify
@@ -45,6 +44,7 @@ def health():
     return jsonify(status="ok", credit=CREDIT, uptime=round(time.time() - STARTED))
 
 
+import threading
 threading.Thread(
     target=lambda: make_server("0.0.0.0", int(os.getenv("PORT", "8080")), app).serve_forever(),
     daemon=True).start()
@@ -125,8 +125,9 @@ async def redeem_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
         STATE[update.effective_user.id] = {"step": "redeem"}
         return await update.message.reply_text("🔑 أرسل المفتاح:", reply_markup=kb_cancel())
-    ok, msg = DB.redeem(update.effective_user.id, ctx.args[0])
-    await update.message.reply_text(msg, reply_markup=kb_main())
+    raw = "".join(ctx.args)
+    ok, msg = DB.redeem(update.effective_user.id, raw)
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb_main())
 
 
 async def channel(update: Update, _):
@@ -466,7 +467,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if st and st["step"] == "redeem":
         STATE.pop(tg, None)
         ok, msg = DB.redeem(tg, t)
-        return await update.message.reply_text(msg, reply_markup=kb_main())
+        return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
+                                               reply_markup=kb_main())
 
     if st and st["step"] in ("px_add", "px_file"):
         STATE.pop(tg, None)
@@ -537,13 +539,18 @@ async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     a = ctx.args
     if not a or a[0] not in DB.DURATIONS:
-        return await update.message.reply_text("مثال: /genkey 30d 5\nالمدد: " + " ".join(DB.DURATIONS))
+        return await update.message.reply_text(
+            "مثال: <code>/genkey 30d 5</code>\nالمدد: <code>"
+            + " ".join(DB.DURATIONS) + "</code>",
+            parse_mode=ParseMode.HTML)
     count = min(int(a[1]), 50) if len(a) > 1 and a[1].isdigit() else 1
     dev = int(a[2]) if len(a) > 2 and a[2].isdigit() else None
     codes = DB.new_keys(a[0], count, update.effective_user.id, dev)
+    if not codes:
+        return await update.message.reply_text("❌ فشل إنشاء المفاتيح.")
     await update.message.reply_text(
-        f"✅ <b>{len(codes)}</b> مفتاح · {a[0]}\n\n" +
-        "\n".join(f"<code>{c}</code>" for c in codes),
+        f"✅ <b>{len(codes)}</b> مفتاح · {a[0]}\n\n"
+        + "\n".join(f"<code>{c}</code>" for c in codes),
         parse_mode=ParseMode.HTML)
 
 
@@ -555,7 +562,7 @@ async def keys_cmd(update: Update, _):
         return await update.message.reply_text("لا مفاتيح.")
     out = []
     for r in rows:
-        st = "🚫" if r["revoked"] else ("⌛️" if r["expires_at"] < time.time() else "✅")
+        st = "🚫" if r["revoked"] else ("⌛️" if (r["expires_at"] or 0) < time.time() else "✅")
         out.append(f"{st} <code>{r['code']}</code> {len(DB.devices_of(r['code']))}/{r['max_devices']}")
     await update.message.reply_text("\n".join(out), parse_mode=ParseMode.HTML)
 
@@ -563,15 +570,15 @@ async def keys_cmd(update: Update, _):
 async def revoke(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id) or not ctx.args:
         return
-    DB.revoke_key(ctx.args[0].upper())
-    await update.message.reply_text("🚫 تم الإلغاء.")
+    ok = DB.revoke_key("".join(ctx.args))
+    await update.message.reply_text("🚫 تم الإلغاء." if ok else "❌ المفتاح غير موجود.")
 
 
 async def resetdev(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id) or not ctx.args:
         return
-    DB.reset_devices(ctx.args[0].upper())
-    await update.message.reply_text("♻️ تم تصفير الأجهزة.")
+    ok = DB.reset_devices("".join(ctx.args))
+    await update.message.reply_text("♻️ تم تصفير الأجهزة." if ok else "❌ المفتاح غير موجود.")
 
 
 async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
