@@ -23,14 +23,14 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("bot")
 
 TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/YourChannel")
-CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/ObeidaTrading")
+CHANNEL_NAME = os.getenv("CHANNEL_NAME", "𝙊𝘽𝙀𝙄𝘿𝘼 𝘾𝙝𝙚𝙘𝙠𝙚𝙧")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 CONC = int(os.getenv("MAX_CONCURRENT", "3"))
 COOL = int(os.getenv("COOLDOWN", "10"))
-MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
-MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
-BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
+MAX_CARDS = int(os.getenv("MAX_CARDS", "200000"))
+MAX_PROXIES = int(os.getenv("MAX_PROXIES", "500"))
+BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "900"))
 STARTED = time.time()
 
 SEM = asyncio.Semaphore(CONC)
