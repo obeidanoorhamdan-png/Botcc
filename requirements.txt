@@ -2,3 +2,4 @@ python-telegram-bot
 httpx
 fake-useragent
 flask
+httpx[socks]
