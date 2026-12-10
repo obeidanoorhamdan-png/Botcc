@@ -3,3 +3,6 @@ httpx
 fake-useragent
 flask
 httpx[socks]
+requests
+beautifulsoup4
+urllib3
