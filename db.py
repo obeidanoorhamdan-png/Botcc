@@ -1,0 +1,267 @@
+"""طبقة التخزين — SQLite."""
+import os
+import secrets
+import sqlite3
+import threading
+import time
+
+DB_PATH = os.getenv("DB_PATH", "data.db")
+LOCK = threading.RLock()
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+DURATIONS = {"1d": 1, "3d": 3, "7d": 7, "14d": 14, "30d": 30,
+             "90d": 90, "365d": 365, "LTD": 36500}
+FREE_DAILY = int(os.getenv("FREE_DAILY", "1000"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  tg_id INTEGER PRIMARY KEY,
+  username TEXT, first_name TEXT, lang TEXT, premium INTEGER DEFAULT 0,
+  plan TEXT DEFAULT 'free', key TEXT, max_devices INTEGER DEFAULT 1,
+  quota_day TEXT, quota_used INTEGER DEFAULT 0,
+  created_at REAL, last_seen REAL
+);
+CREATE TABLE IF NOT EXISTS keys(
+  code TEXT PRIMARY KEY, days INTEGER, label TEXT, plan TEXT DEFAULT 'pro',
+  max_devices INTEGER DEFAULT 1, created_by INTEGER,
+  created_at REAL, expires_at REAL, revoked INTEGER DEFAULT 0, note TEXT
+);
+CREATE TABLE IF NOT EXISTS devices(
+  key TEXT, tg_id INTEGER, label TEXT, added_at REAL,
+  PRIMARY KEY(key, tg_id)
+);
+CREATE TABLE IF NOT EXISTS proxies(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER, raw TEXT, url TEXT,
+  host TEXT, port INTEGER, latency INTEGER,
+  oks INTEGER DEFAULT 0, fails INTEGER DEFAULT 0, streak INTEGER DEFAULT 0,
+  disabled INTEGER DEFAULT 0, added_at REAL, checked_at REAL,
+  UNIQUE(tg_id, url)
+);
+CREATE INDEX IF NOT EXISTS ix_proxies_user ON proxies(tg_id, disabled);
+"""
+
+
+def _con():
+    c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=10000")
+    return c
+
+
+def init():
+    with LOCK:
+        c = _con()
+        c.executescript(SCHEMA)
+        c.commit()
+        c.close()
+
+
+def q(sql, args=()):
+    with LOCK:
+        c = _con()
+        cur = c.execute(sql, args)
+        c.commit()
+        rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+        c.close()
+        return rows
+
+
+def q1(sql, args=()):
+    r = q(sql, args)
+    return r[0] if r else None
+
+
+def today():
+    return time.strftime("%Y-%m-%d")
+
+
+# ---------------- users ----------------
+def sync_user(u):
+    with LOCK:
+        q("""INSERT INTO users(tg_id,username,first_name,lang,premium,created_at,last_seen)
+             VALUES(?,?,?,?,?,?,?)
+             ON CONFLICT(tg_id) DO UPDATE SET
+               username=excluded.username, first_name=excluded.first_name,
+               lang=excluded.lang, premium=excluded.premium, last_seen=excluded.last_seen""",
+          (u.id, u.username, u.first_name, u.language_code, int(bool(u.is_premium)),
+           time.time(), time.time()))
+    return get_user(u.id)
+
+
+def get_user(tg_id):
+    return q1("SELECT * FROM users WHERE tg_id=?", (tg_id,))
+
+
+def effective(user):
+    """الخطة الفعلية بعد التحقق من صلاحية المفتاح."""
+    if not user:
+        return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
+    if not user.get("key"):
+        return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
+
+    k = q1("SELECT * FROM keys WHERE code=?", (user["key"],))
+    if not k or k["revoked"] or (k["expires_at"] or 0) < time.time():
+        with LOCK:
+            q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE tg_id=?",
+              (user["tg_id"],))
+        return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
+
+    return {"plan": "pro", "max_devices": k["max_devices"],
+            "key": k["code"], "expires_at": k["expires_at"]}
+
+
+def daily_limit(plan):
+    return None if plan == "pro" else FREE_DAILY
+
+
+def used_today(tg_id):
+    r = q1("SELECT quota_day, quota_used FROM users WHERE tg_id=?", (tg_id,))
+    if not r or r["quota_day"] != today():
+        return 0
+    return r["quota_used"] or 0
+
+
+def remaining(user):
+    eff = effective(user)
+    lim = daily_limit(eff["plan"])
+    if lim is None:
+        return None
+    return max(0, lim - used_today(user["tg_id"]))
+
+
+def add_usage(tg_id, n):
+    with LOCK:
+        r = q1("SELECT quota_day FROM users WHERE tg_id=?", (tg_id,))
+        if not r or r["quota_day"] != today():
+            q("UPDATE users SET quota_day=?, quota_used=? WHERE tg_id=?", (today(), n, tg_id))
+        else:
+            q("UPDATE users SET quota_used=quota_used+? WHERE tg_id=?", (n, tg_id))
+
+
+# ---------------- keys ----------------
+def _rand(n=6):
+    return "".join(secrets.choice(ALPHABET) for _ in range(n))
+
+
+def new_keys(label, count, admin_id, devices=None):
+    days = DURATIONS.get(label)
+    if days is None:
+        return []
+    if devices is None:
+        devices = 5 if days >= 36500 else (3 if days >= 30 else 2)
+    out = []
+    with LOCK:
+        for _ in range(count):
+            code = f"OBEIDA-{_rand()}-{label}"
+            while q1("SELECT 1 FROM keys WHERE code=?", (code,)):
+                code = f"OBEIDA-{_rand()}-{label}"
+            q("""INSERT INTO keys(code,days,label,plan,max_devices,created_by,created_at,expires_at)
+                 VALUES(?,?,?,?,?,?,?,?)""",
+              (code, days, label, "pro", devices, admin_id, time.time(),
+               time.time() + days * 86400))
+            out.append(code)
+    return out
+
+
+def get_key(code):
+    return q1("SELECT * FROM keys WHERE code=?", (code,))
+
+
+def revoke_key(code):
+    q("UPDATE keys SET revoked=1 WHERE code=?", (code,))
+    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (code,))
+
+
+def devices_of(code):
+    return q("SELECT * FROM devices WHERE key=? ORDER BY added_at", (code,))
+
+
+def redeem(tg_id, code):
+    code = (code or "").strip().upper()
+    k = get_key(code)
+    if not k:
+        return False, "❌ المفتاح غير موجود."
+    if k["revoked"]:
+        return False, "🚫 المفتاح ملغى."
+    if (k["expires_at"] or 0) < time.time():
+        return False, "⌛️ المفتاح منتهي."
+    devs = devices_of(code)
+    if tg_id in [d["tg_id"] for d in devs]:
+        q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
+          (code, k["max_devices"], tg_id))
+        return True, "✅ المفتاح مفعّل على حسابك بالفعل."
+    if len(devs) >= k["max_devices"]:
+        return False, f"🔒 المفتاح مستهلك ({len(devs)}/{k['max_devices']} جهاز)."
+    with LOCK:
+        q("INSERT OR REPLACE INTO devices(key,tg_id,label,added_at) VALUES(?,?,?,?)",
+          (code, tg_id, str(tg_id), time.time()))
+        q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
+          (code, k["max_devices"], tg_id))
+    return True, f"✅ تم التفعيل — {k['label']} · {len(devs) + 1}/{k['max_devices']} جهاز."
+
+
+def reset_devices(code):
+    q("DELETE FROM devices WHERE key=?", (code,))
+    q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE key=?", (code,))
+
+
+def list_keys(limit=30):
+    return q("SELECT * FROM keys ORDER BY created_at DESC LIMIT ?", (limit,))
+
+
+def stats():
+    return {
+        "users": (q1("SELECT COUNT(*) c FROM users") or {}).get("c", 0),
+        "pro": (q1("SELECT COUNT(*) c FROM users WHERE plan='pro'") or {}).get("c", 0),
+        "keys": (q1("SELECT COUNT(*) c FROM keys WHERE revoked=0") or {}).get("c", 0),
+        "proxies": (q1("SELECT COUNT(*) c FROM proxies WHERE disabled=0") or {}).get("c", 0),
+        "today": (q1("SELECT SUM(quota_used) s FROM users WHERE quota_day=?",
+                     (today(),)) or {}).get("s", 0) or 0,
+    }
+
+
+def all_users():
+    return q("SELECT tg_id FROM users")
+
+
+# ---------------- proxies ----------------
+def add_proxy(tg_id, raw, url, host, port, latency):
+    q("""INSERT OR REPLACE INTO proxies(tg_id,raw,url,host,port,latency,added_at,checked_at,streak)
+         VALUES(?,?,?,?,?,?,?,?,0)""",
+      (tg_id, raw, url, host, port, latency, time.time(), time.time()))
+
+
+def proxies_of(tg_id, only_ok=True):
+    sql = "SELECT * FROM proxies WHERE tg_id=?"
+    if only_ok:
+        sql += " AND disabled=0"
+    return q(sql + " ORDER BY latency ASC", (tg_id,))
+
+
+def count_proxies(tg_id):
+    return (q1("SELECT COUNT(*) c FROM proxies WHERE tg_id=? AND disabled=0",
+               (tg_id,)) or {}).get("c", 0)
+
+
+def del_proxy(tg_id, pid):
+    q("DELETE FROM proxies WHERE id=? AND tg_id=?", (pid, tg_id))
+
+
+def clear_proxies(tg_id):
+    q("DELETE FROM proxies WHERE tg_id=?", (tg_id,))
+
+
+def report_proxy(pid, ok):
+    with LOCK:
+        if ok:
+            q("UPDATE proxies SET oks=oks+1, streak=0, checked_at=? WHERE id=?",
+              (time.time(), pid))
+        else:
+            q("UPDATE proxies SET fails=fails+1, streak=streak+1, checked_at=? WHERE id=?",
+              (time.time(), pid))
+            q("UPDATE proxies SET disabled=1 WHERE id=? AND streak>=?",
+              (pid, int(os.getenv("PROXY_MAX_FAILS", "3"))))
+
+
+def all_proxies():
+    return q("SELECT * FROM proxies WHERE disabled=0")
