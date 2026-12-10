@@ -17,7 +17,7 @@ from werkzeug.serving import make_server
 import db as DB
 import px as PX
 import scraper as SCRAPER
-from engine import CREDIT, ShopifyChecker, mask, parse_card
+from engine_api import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("bot")
@@ -60,9 +60,7 @@ def is_admin(uid):
 
 # ---------------- تطبيع البطاقة ----------------
 def normalize_card(raw):
-    """يطبّع البطاقة إلى صيغة موحدة: num|mm|yy|cvv (سنة من رقمين).
-    يقبل:  num|mm|yyyy|cvv  أو  num|mm|yy|cvv  أو فواصل , : / ومسافات.
-    """
+    """يطبّع البطاقة إلى صيغة موحدة: num|mm|yy|cvv (سنة من رقمين)."""
     if not raw:
         return raw
     s = (str(raw).strip()
@@ -211,7 +209,6 @@ async def px_test(update, u):
 
 # ---------------- رسائل الصابات ----------------
 def _hide_proxy(p):
-    """يخفي البروكسي في عرض الرسالة."""
     if not p:
         return "direct"
     try:
@@ -249,7 +246,6 @@ async def send_charged(bot, tg_id, r):
 
 
 async def send_live(bot, tg_id, r):
-    """رسالة LIVE احترافية."""
     txt = (
         "╔════════════════════════╗\n"
         "║  ⚡ <b>LIVE — البطاقة حية</b>  ║\n"
@@ -266,7 +262,6 @@ async def send_live(bot, tg_id, r):
 
 
 async def send_3ds(bot, tg_id, r):
-    """رسالة 3DS احترافية."""
     txt = (
         "╔══════════════════════════════╗\n"
         "║  🔐 <b>3DS — تحتاج تحقق 3D</b>      ║\n"
@@ -332,7 +327,7 @@ def progress_bar(done, total, width=20):
 
 
 async def do_check(card, site, mode, tg):
-    card = normalize_card(card)          # ← تطبيع الصيغة
+    card = normalize_card(card)
     p = parse_card(card)
     if not p:
         return {"status": "ERROR", "message": "صيغة غير صالحة", "card": mask(card),
@@ -456,7 +451,6 @@ async def run_bulk(update, u, site, raw, mode):
             done += 1
             DB.add_usage(tg, 1)
 
-            # إرسال الصابة فوراً
             if r["status"] in ("CHARGED", "LIVE", "3DS"):
                 await push_hit(bot, tg, r)
 
