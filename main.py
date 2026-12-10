@@ -1,4 +1,4 @@
-"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية."""
+"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية + باحث متاجر تلقائي."""
 import asyncio
 import html
 import io
@@ -17,6 +17,7 @@ from werkzeug.serving import make_server
 import db as DB
 import px as PX
 import scraper as SCRAPER
+import store_finder as SF
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -28,9 +29,9 @@ CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 CONC = int(os.getenv("MAX_CONCURRENT", "3"))
 COOL = int(os.getenv("COOLDOWN", "10"))
-MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
-MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
-BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
+MAX_CARDS = int(os.getenv("MAX_CARDS", "20000"))
+MAX_PROXIES = int(os.getenv("MAX_PROXIES", "600"))
+BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "900"))
 STARTED = time.time()
 
 SEM = asyncio.Semaphore(CONC)
@@ -219,7 +220,6 @@ def _hide_proxy(p):
 
 
 async def send_charged(bot, tg_id, r):
-    """رسالة CHARGED احترافية — للأدمن فقط."""
     txt = (
         "╔══════════════════════════════╗\n"
         "║  ✅ <b>CHARGED — صابة مؤكدة</b>     ║\n"
@@ -278,7 +278,6 @@ async def send_3ds(bot, tg_id, r):
 
 
 async def push_hit(bot, user_tg, r):
-    """CHARGED للأدمن فقط. LIVE/3DS للمستخدم + الأدمن."""
     status = r.get("status")
     if status == "CHARGED":
         for a in ADMINS:
@@ -763,9 +762,32 @@ async def on_err(update, ctx):
 
 
 # ---------------- startup ----------------
+async def _store_finder_task(app):
+    """يشغّل باحث المتاجر في الخلفية ويرسل للأدمن."""
+    async def send_to_admins(text):
+        for admin_id in ADMINS:
+            try:
+                await app.bot.send_message(
+                    admin_id, text, parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True)
+            except Exception as e:
+                log.warning("store_finder: فشل إرسال للأدمن %s: %s", admin_id, e)
+
+    finder = SF.StoreFinder(send_callback=send_to_admins)
+    log.info("store_finder: بدء الخدمة الخلفية")
+    try:
+        await finder.run()
+    except asyncio.CancelledError:
+        finder.stop()
+        raise
+    except Exception as e:
+        log.exception("store_finder: خطأ: %s", e)
+
+
 async def _post_init(app):
     app.create_task(SCRAPER.loop())
-    log.info("scraper: بدأت الخدمة الخلفية")
+    app.create_task(_store_finder_task(app))
+    log.info("scraper + store_finder: بدأت الخدمات الخلفية")
 
 
 def main():
