@@ -1,4 +1,4 @@
-"""بوت فحص بطاقات شوبيفاي + Stripe Auth — نسخة احترافية نهائية."""
+"""بوت فحص بطاقات شوبيفاي + Stripe — نسخة احترافية نهائية."""
 import asyncio
 import html
 import io
@@ -19,7 +19,7 @@ import db as DB
 import px as PX
 import scraper as SCRAPER
 import store_finder as SF
-import stripe_auth as SA
+import stripe_engine as SE
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -39,7 +39,7 @@ STARTED = time.time()
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
-STRIPE = SA.StripeAuth()
+STRIPE = SE.StripeChecker()
 
 STORE_FINDER_TASK = None
 
@@ -89,8 +89,9 @@ def normalize_card(raw):
 
 
 # ---------------- UI ----------------
-def kb_main():
-    return InlineKeyboardMarkup([
+def kb_main(uid=None):
+    """أزرار /start — مع زر لوحة الأدمن إذا كان المستخدم أدمن."""
+    buttons = [
         [InlineKeyboardButton("🔎 Shopify", callback_data="s_charge"),
          InlineKeyboardButton("🎯 Stripe", callback_data="s_stripe")],
         [InlineKeyboardButton("📄 Shopify ملف", callback_data="m_charge"),
@@ -101,7 +102,13 @@ def kb_main():
          InlineKeyboardButton("👤 حسابي", callback_data="me")],
         [InlineKeyboardButton("📢 القناة", url=CHANNEL_URL),
          InlineKeyboardButton("🔑 تفعيل مفتاح", callback_data="redeem")],
-    ])
+    ]
+    # ✅ زر لوحة الأدمن يظهر للأدمن فقط
+    if uid is not None and uid in ADMINS:
+        buttons.append([
+            InlineKeyboardButton("🛠 لوحة الأدمن", callback_data="adm_home")
+        ])
+    return InlineKeyboardMarkup(buttons)
 
 
 def kb_cancel():
@@ -143,7 +150,8 @@ def quota_line(u):
 async def start(update: Update, _):
     u = DB.sync_user(update.effective_user)
     await update.message.reply_text(WELCOME + "\n\n" + quota_line(u),
-                                    parse_mode=ParseMode.HTML, reply_markup=kb_main())
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=kb_main(update.effective_user.id))
 
 
 async def me(update: Update, _):
@@ -155,7 +163,8 @@ async def me(update: Update, _):
         f"الخطة: <b>{eff['plan']}</b>\nالمفتاح: <code>{html.escape(str(eff['key'] or '—'))}</code>\n"
         f"ينتهي: {exp}\nالأجهزة: {eff['max_devices']}\n"
         f"البروكسيات: {DB.count_proxies(u['tg_id'])}\n\n{quota_line(u)}",
-        parse_mode=ParseMode.HTML, reply_markup=kb_main())
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_main(update.effective_user.id))
 
 
 async def redeem_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -165,7 +174,8 @@ async def redeem_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("🔑 أرسل المفتاح:", reply_markup=kb_cancel())
     raw = "".join(ctx.args)
     ok, msg = DB.redeem(update.effective_user.id, raw)
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+    await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
+                                    reply_markup=kb_main(update.effective_user.id))
 
 
 async def channel(update: Update, _):
@@ -178,7 +188,8 @@ async def ping(update: Update, _):
 
 async def cancel(update: Update, _):
     STATE.pop(update.effective_user.id, None)
-    await update.message.reply_text("تم الإلغاء.", reply_markup=kb_main())
+    await update.message.reply_text("تم الإلغاء.",
+                                    reply_markup=kb_main(update.effective_user.id))
 
 
 # ---------------- proxy ----------------
@@ -380,7 +391,7 @@ async def gate(update, u, n):
         lim = DB.PRO_DAILY if eff["plan"] == "pro" else DB.FREE_DAILY
         await update.message.reply_text(
             f"🚫 انتهت كوتا اليوم ({lim}).\n🔑 فعّل مفتاح عبر /redeem",
-            reply_markup=kb_main())
+            reply_markup=kb_main(u["tg_id"]))
         return None
     if rem is not None and n > rem:
         return rem
@@ -397,7 +408,7 @@ async def run_single(update, u, site, card, mode):
         r = await do_check(card, site, mode, u["tg_id"])
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
-                          parse_mode=ParseMode.HTML, reply_markup=kb_main(),
+                          parse_mode=ParseMode.HTML, reply_markup=kb_main(u["tg_id"]),
                           disable_web_page_preview=True)
         await push_hit(update.get_bot(), u["tg_id"], r)
     finally:
@@ -526,7 +537,8 @@ async def run_bulk(update, u, site, raw, mode):
         summary += "\n\n❌ <b>أسباب الفشل:</b>\n"
         for reason, cnt in sorted(err_reasons.items(), key=lambda x: -x[1])[:5]:
             summary += f"  • {html.escape(reason)}: <b>{cnt}</b>\n"
-    await msg.edit_text(summary, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+    await msg.edit_text(summary, parse_mode=ParseMode.HTML,
+                        reply_markup=kb_main(tg))
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if hits:
@@ -546,16 +558,17 @@ async def run_single_stripe(update, u, card, proxy_url):
     BUSY.add(u["tg_id"])
     try:
         m = await update.message.reply_text(
-            f"🎯 فحص Stripe {html.escape(SA.mask(card))}...",
+            f"🎯 فحص Stripe {html.escape(mask(card))}...",
             parse_mode=ParseMode.HTML)
-        p = SA.parse_card(card)
+        p = SE.parse_card(card)
         if not p:
             return await m.edit_text("❌ صيغة البطاقة غير صالحة.")
         r = await STRIPE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
                                proxy=proxy_url, log=log.info)
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
-                          parse_mode=ParseMode.HTML, reply_markup=kb_main(),
+                          parse_mode=ParseMode.HTML,
+                          reply_markup=kb_main(u["tg_id"]),
                           disable_web_page_preview=True)
         await push_hit(update.get_bot(), u["tg_id"], r)
     finally:
@@ -566,7 +579,7 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
     lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
     cards, seen, bad = [], set(), 0
     for l in lines:
-        p = SA.parse_card(l)
+        p = SE.parse_card(l)
         if not p:
             bad += 1
             continue
@@ -607,12 +620,12 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
                 STRIPE.check(c["cc"], c["mm"], c["yy"], c["cvv"],
                              proxy=proxy_url, log=log.info), 150)
         except asyncio.TimeoutError:
-            return {"status": "ERROR", "message": "مهلة", "card": SA.mask(c["cc"]),
+            return {"status": "ERROR", "message": "مهلة", "card": mask(c["cc"]),
                     "elapsed": 150, "proxy": proxy_url or "direct",
                     "site": "cucciobeauty.co.uk"}
         except Exception as e:
             return {"status": "ERROR", "message": f"{type(e).__name__}",
-                    "card": SA.mask(c["cc"]), "elapsed": 0,
+                    "card": mask(c["cc"]), "elapsed": 0,
                     "proxy": proxy_url or "direct",
                     "site": "cucciobeauty.co.uk"}
 
@@ -680,7 +693,8 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
         summary += "\n\n❌ <b>أسباب الفشل:</b>\n"
         for reason, cnt in sorted(err_reasons.items(), key=lambda x: -x[1])[:5]:
             summary += f"  • {html.escape(reason)}: <b>{cnt}</b>\n"
-    await msg.edit_text(summary, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+    await msg.edit_text(summary, parse_mode=ParseMode.HTML,
+                        reply_markup=kb_main(tg))
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if hits:
@@ -772,14 +786,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         STATE.pop(tg, None)
         return await q.edit_message_text(WELCOME + "\n\n" + quota_line(u),
                                          parse_mode=ParseMode.HTML,
-                                         reply_markup=kb_main())
+                                         reply_markup=kb_main(tg))
     if d == "cancel":
         STATE.pop(tg, None)
-        return await q.edit_message_text("تم الإلغاء.", reply_markup=kb_main())
+        return await q.edit_message_text("تم الإلغاء.",
+                                         reply_markup=kb_main(tg))
     if d == "me":
         return await q.edit_message_text(
             f"👤 الخطة: <b>{DB.effective(u)['plan']}</b>\n{quota_line(u)}",
-            parse_mode=ParseMode.HTML, reply_markup=kb_main())
+            parse_mode=ParseMode.HTML, reply_markup=kb_main(tg))
     if d == "redeem":
         STATE[tg] = {"step": "redeem"}
         return await q.edit_message_text("🔑 أرسل المفتاح:", reply_markup=kb_cancel())
@@ -836,7 +851,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         STATE.pop(tg, None)
         ok, msg = DB.redeem(tg, t)
         return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
-                                               reply_markup=kb_main())
+                                               reply_markup=kb_main(tg))
 
     if st and st["step"] == "stripe_card":
         STATE.pop(tg, None)
@@ -852,7 +867,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                                    parse_mode=ParseMode.HTML,
                                                    reply_markup=kb_cancel())
         return await update.message.reply_text("استخدم /chk أو /st أو /mchk أو /mst أو /proxy.",
-                                               reply_markup=kb_main())
+                                               reply_markup=kb_main(tg))
 
     if st["step"] == "site":
         if " " in t or "." not in t:
