@@ -1,4 +1,6 @@
-"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية + باحث متاجر تلقائي."""
+"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية.
+store_finder يعمل يدوياً بأمر /stores_start لتوفير الموارد.
+"""
 import asyncio
 import html
 import io
@@ -29,14 +31,17 @@ CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 CONC = int(os.getenv("MAX_CONCURRENT", "3"))
 COOL = int(os.getenv("COOLDOWN", "10"))
-MAX_CARDS = int(os.getenv("MAX_CARDS", "20000"))
-MAX_PROXIES = int(os.getenv("MAX_PROXIES", "600"))
-BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "900"))
+MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
+MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
+BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
 STARTED = time.time()
 
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
+
+# متغير عام لمهمة store_finder
+STORE_FINDER_TASK = None
 
 app = Flask(__name__)
 
@@ -45,9 +50,11 @@ app = Flask(__name__)
 @app.route("/health")
 def health():
     s = SCRAPER.last_stats()
+    sf_status = "running" if (STORE_FINDER_TASK and not STORE_FINDER_TASK.done()) else "stopped"
     return jsonify(status="ok", credit=CREDIT,
                    uptime=round(time.time() - STARTED),
-                   scraper=s, last_run=SCRAPER.last_run())
+                   scraper=s, last_run=SCRAPER.last_run(),
+                   store_finder=sf_status)
 
 
 threading.Thread(
@@ -682,12 +689,15 @@ async def admin(update: Update, _):
     sc = SCRAPER.last_stats()
     sc_line = (f"🔄 خام: {sc.get('raw', 0)} · صالح: {sc.get('valid', 0)} · "
                f"محفوظ: {sc.get('stored', 0)}" if sc else "🔄 لم تكتمل دورة بعد")
+    sf_status = "🟢 يعمل" if (STORE_FINDER_TASK and not STORE_FINDER_TASK.done()) else "🔴 متوقف"
     await update.message.reply_text(
         f"<b>🛠 لوحة الأدمن</b>\n\n👥 {s['users']} · 💎 {s['pro']}\n"
         f"🔑 {s['keys']} · 🌐 {s['proxies']}\n📊 اليوم: {s['today']}\n\n"
-        f"{sc_line}\n\n"
+        f"{sc_line}\n"
+        f"🏪 store_finder: {sf_status}\n\n"
         "<code>/genkey 30d 5</code>\n<code>/genkey LTD 1 5</code>\n"
         "<code>/keys</code> · <code>/revoke CODE</code> · <code>/resetdev CODE</code>\n"
+        "<code>/stores_start</code> · <code>/stores_stop</code> · <code>/stores_status</code>\n"
         "<code>/broadcast نص</code>",
         parse_mode=ParseMode.HTML)
 
@@ -757,11 +767,7 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"📢 {ok} وصل.")
 
 
-async def on_err(update, ctx):
-    log.exception("err", exc_info=ctx.error)
-
-
-# ---------------- startup ----------------
+# ---------------- store_finder (يدوي) ----------------
 async def _store_finder_task(app):
     """يشغّل باحث المتاجر في الخلفية ويرسل للأدمن."""
     async def send_to_admins(text):
@@ -774,20 +780,63 @@ async def _store_finder_task(app):
                 log.warning("store_finder: فشل إرسال للأدمن %s: %s", admin_id, e)
 
     finder = SF.StoreFinder(send_callback=send_to_admins)
-    log.info("store_finder: بدء الخدمة الخلفية")
+    log.info("store_finder: بدء الخدمة")
     try:
         await finder.run()
     except asyncio.CancelledError:
         finder.stop()
+        log.info("store_finder: تم الإيقاف بواسطة الأدمن")
         raise
     except Exception as e:
         log.exception("store_finder: خطأ: %s", e)
 
 
+async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يبدأ باحث المتاجر يدوياً."""
+    global STORE_FINDER_TASK
+    if not is_admin(update.effective_user.id):
+        return
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        return await update.message.reply_text("⚠️ store_finder يعمل بالفعل.")
+    STORE_FINDER_TASK = ctx.application.create_task(_store_finder_task(ctx.application))
+    await update.message.reply_text(
+        "✅ بدأ باحث المتاجر.\n"
+        "سترسل المتاجر الصالحة لك هنا تلقائياً.\n"
+        "للإيقاف: /stores_stop")
+
+
+async def stores_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يوقف باحث المتاجر."""
+    global STORE_FINDER_TASK
+    if not is_admin(update.effective_user.id):
+        return
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        STORE_FINDER_TASK.cancel()
+        STORE_FINDER_TASK = None
+        return await update.message.reply_text("🛑 تم إيقاف باحث المتاجر.")
+    await update.message.reply_text("ℹ️ store_finder لا يعمل.")
+
+
+async def stores_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """يعرض حالة store_finder."""
+    if not is_admin(update.effective_user.id):
+        return
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        await update.message.reply_text("🟢 store_finder يعمل الآن.")
+    else:
+        await update.message.reply_text("🔴 store_finder متوقف.\nللبدء: /stores_start")
+
+
+async def on_err(update, ctx):
+    log.exception("err", exc_info=ctx.error)
+
+
+# ---------------- startup ----------------
 async def _post_init(app):
+    # scraper فقط تلقائي — store_finder يدوي
     app.create_task(SCRAPER.loop())
-    app.create_task(_store_finder_task(app))
-    log.info("scraper + store_finder: بدأت الخدمات الخلفية")
+    log.info("scraper: بدأت الخدمة الخلفية")
+    log.info("store_finder: جاهز (استخدم /stores_start لتشغيله)")
 
 
 def main():
@@ -801,7 +850,9 @@ def main():
                      ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
                      ("channel", channel), ("ping", ping), ("cancel", cancel),
                      ("admin", admin), ("genkey", genkey), ("keys", keys_cmd),
-                     ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast)]:
+                     ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast),
+                     ("stores_start", stores_start), ("stores_stop", stores_stop),
+                     ("stores_status", stores_status)]:
         a.add_handler(CommandHandler(name, fn))
     a.add_handler(CallbackQueryHandler(on_button))
     a.add_handler(MessageHandler(filters.Document.ALL, on_doc))
