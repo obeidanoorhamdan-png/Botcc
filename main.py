@@ -1,8 +1,4 @@
-"""بوت فحص بطاقات Shopify + Braintree + PayPal — نسخة احترافية نهائية.
-- فحص متوازي للمستخدمين المتعددين
-- المجاني: 20 ثانية بين كل فحص
-- المدفوع: بلا مهلة
-"""
+"""بوت فحص البطاقات — واجهة أزرار احترافية + أوامر فقط."""
 import asyncio
 import html
 import io
@@ -33,6 +29,7 @@ log = logging.getLogger("bot")
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/YourChannel")
 CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "https://t.me/YourAdmin")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 CONC = int(os.getenv("MAX_CONCURRENT", "20"))
 COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))
@@ -96,19 +93,14 @@ def normalize_card(raw):
 
 # ---------------- UI ----------------
 def kb_main(uid=None):
+    """الأزرار الرئيسية — عامة فقط. الأدمن له زر لوحة منفصل."""
     buttons = [
-        [InlineKeyboardButton("🔎 Shopify", callback_data="s_charge"),
-         InlineKeyboardButton("💳 Braintree $1", callback_data="s_braintree")],
-        [InlineKeyboardButton("💰 PayPal $1", callback_data="s_paypal"),
-         InlineKeyboardButton("📄 Shopify ملف", callback_data="m_charge")],
-        [InlineKeyboardButton("🗂 Braintree ملف", callback_data="m_braintree"),
-         InlineKeyboardButton("💳 PayPal ملف", callback_data="m_paypal")],
-        [InlineKeyboardButton("⚡ Shopify سريع", callback_data="s_auth"),
-         InlineKeyboardButton("🗂 Shopify سريع ملف", callback_data="m_auth")],
-        [InlineKeyboardButton("🌐 البروكسيات", callback_data="px"),
-         InlineKeyboardButton("👤 حسابي", callback_data="me")],
-        [InlineKeyboardButton("📢 القناة", url=CHANNEL_URL),
-         InlineKeyboardButton("🔑 تفعيل مفتاح", callback_data="redeem")],
+        [InlineKeyboardButton("👤 حسابي", callback_data="me"),
+         InlineKeyboardButton("💎 الأسعار", callback_data="prices")],
+        [InlineKeyboardButton("🌐 شراء بروكسي", callback_data="buy_proxy"),
+         InlineKeyboardButton("📢 قناتي", url=CHANNEL_URL)],
+        [InlineKeyboardButton("📞 تواصل مع الأدمن", url=ADMIN_CONTACT),
+         InlineKeyboardButton("📖 الأوامر", callback_data="help")],
     ]
     if uid is not None and uid in ADMINS:
         buttons.append([InlineKeyboardButton("🛠 لوحة الأدمن", callback_data="adm_home")])
@@ -119,28 +111,22 @@ def kb_cancel():
     return InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء", callback_data="cancel")]])
 
 
-def kb_proxy():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📋 القائمة", callback_data="px_list"),
-         InlineKeyboardButton("🧪 فحص الكل", callback_data="px_test")],
-        [InlineKeyboardButton("🔄 آخر تحديث", callback_data="px_status")],
-        [InlineKeyboardButton("🗑 حذف الكل", callback_data="px_clear")],
-        [InlineKeyboardButton("🔙 رجوع", callback_data="home")],
-    ])
+def kb_back():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="home")]])
 
 
 WELCOME = (
     "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
-    "🔎 <b>/chk</b> — Shopify بطاقة\n"
-    "💳 <b>/st</b> — Braintree $1 بطاقة\n"
-    "💰 <b>/pp</b> — PayPal $1 بطاقة\n"
-    "📄 <b>/mchk</b> — Shopify ملف\n"
-    "🗂 <b>/mst</b> — Braintree ملف\n"
-    "💳 <b>/mpp</b> — PayPal ملف\n"
-    "🌐 <b>/proxy</b> — إدارة البروكسيات\n"
-    "🔑 <b>/redeem</b> — تفعيل مفتاح\n\n"
-    f"🎁 المجاني: <b>{DB.FREE_DAILY}</b>/يوم · المدفوع: <b>{DB.PRO_DAILY}</b>"
+    "📖 <b>الأوامر:</b>\n"
+    "🔎 <code>/chk</code> — Shopify بطاقة\n"
+    "💳 <code>/st</code> — Braintree $1\n"
+    "💰 <code>/pp</code> — PayPal $1\n"
+    "📄 <code>/mchk</code> — Shopify ملف\n"
+    "🗂 <code>/mst</code> — Braintree ملف\n"
+    "💳 <code>/mpp</code> — PayPal ملف\n"
+    "🔑 <code>/redeem</code> — تفعيل مفتاح\n\n"
+    "💡 يمكنك استخدام <code>.chk</code> بدلاً من <code>/chk</code>"
 )
 
 
@@ -155,22 +141,67 @@ def quota_line(u):
 # ---------------- basic ----------------
 async def start(update: Update, _):
     u = DB.sync_user(update.effective_user)
-    await update.message.reply_text(WELCOME + "\n\n" + quota_line(u),
-                                    parse_mode=ParseMode.HTML,
-                                    reply_markup=kb_main(update.effective_user.id))
+    await update.message.reply_text(
+        WELCOME + "\n\n" + quota_line(u),
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_main(update.effective_user.id))
 
 
-async def me(update: Update, _):
+async def me_cmd(update: Update, _):
     u = DB.sync_user(update.effective_user)
     eff = DB.effective(u)
     exp = time.strftime("%Y-%m-%d", time.localtime(eff["expires_at"])) if eff["expires_at"] else "—"
-    await update.message.reply_text(
-        f"👤 <b>حسابي</b>\n\nID: <code>{u['tg_id']}</code>\n"
-        f"الخطة: <b>{eff['plan']}</b>\nالمفتاح: <code>{html.escape(str(eff['key'] or '—'))}</code>\n"
-        f"ينتهي: {exp}\nالأجهزة: {eff['max_devices']}\n"
-        f"البروكسيات: {DB.count_proxies(u['tg_id'])}\n\n{quota_line(u)}",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_main(update.effective_user.id))
+    txt = (
+        f"👤 <b>حسابي</b>\n\n"
+        f"🆔 ID: <code>{u['tg_id']}</code>\n"
+        f"👤 الاسم: {html.escape(u.get('first_name') or '—')}\n"
+        f"📛 اليوزر: @{html.escape(u.get('username') or '—')}\n\n"
+        f"💎 <b>الخطة:</b> {eff['plan']}\n"
+        f"🔑 <b>المفتاح:</b> <code>{html.escape(str(eff['key'] or '—'))}</code>\n"
+        f"📅 <b>ينتهي:</b> {exp}\n"
+        f"📱 <b>الأجهزة:</b> {eff['max_devices']}\n"
+        f"🌐 <b>البروكسيات:</b> {DB.count_proxies(u['tg_id'])}\n\n"
+        f"{quota_line(u)}"
+    )
+    purchases = DB.list_purchases(u["tg_id"], limit=5)
+    if purchases:
+        txt += "\n\n🛒 <b>آخر المشتريات:</b>\n"
+        for p in purchases:
+            date = time.strftime("%Y-%m-%d", time.localtime(p["created_at"]))
+            txt += f"  • {p['item_type']} — ${p['amount']:.2f} ({date})\n"
+
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML,
+                                    reply_markup=kb_main(u["tg_id"]))
+
+
+async def prices_text():
+    txt = "<b>💎 أسعار الاشتراكات</b>\n\n"
+    for key, plan in DB.SUBSCRIPTION_PLANS.items():
+        txt += f"• <b>{plan['name']}</b> — <b>${plan['price']:.2f}</b> ({plan['days']} يوم)\n"
+    txt += "\n📞 للاشتراك: تواصل مع الأدمن"
+    return txt
+
+
+async def buy_proxy_text():
+    txt = "<b>🌐 باقات البروكسي</b>\n\n"
+    for key, pack in DB.PROXY_PACKS.items():
+        txt += f"• <b>{pack['name']}</b> — <b>${pack['price']:.2f}</b> ({pack['days']} يوم)\n"
+    txt += "\n📞 للشراء: تواصل مع الأدمن"
+    return txt
+
+
+async def help_text():
+    return (
+        "<b>📖 الأوامر</b>\n\n"
+        "🔎 <code>/chk</code> أو <code>.chk</code> — Shopify بطاقة\n"
+        "💳 <code>/st</code> أو <code>.st</code> — Braintree $1 بطاقة\n"
+        "💰 <code>/pp</code> أو <code>.pp</code> — PayPal $1 بطاقة\n"
+        "📄 <code>/mchk</code> أو <code>.mchk</code> — Shopify ملف\n"
+        "🗂 <code>/mst</code> أو <code>.mst</code> — Braintree ملف\n"
+        "💳 <code>/mpp</code> أو <code>.mpp</code> — PayPal ملف\n"
+        "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
+        "👤 <code>/me</code> — حسابي\n"
+    )
 
 
 async def redeem_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -199,40 +230,24 @@ async def cancel(update: Update, _):
 
 
 # ---------------- proxy ----------------
-def px_text(u):
-    rows = DB.proxies_of(u["tg_id"])
-    head = f"🌐 <b>بروكسياتك</b> — {len(rows)}/{MAX_PROXIES}\n"
-    if not rows:
-        return head + "\nلا يوجد. سيتم الجلب تلقائياً خلال دقائق."
-    body = "\n".join(
-        f"<code>{i + 1}. {html.escape(r['host'])}:{r['port']}</code> · {r['latency']}ms"
-        for i, r in enumerate(rows[:20])
-    )
-    return head + "\n" + body
-
-
 async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """البروكسي للأدمن فقط."""
     u = DB.sync_user(update.effective_user)
-    if ctx.args and ctx.args[0] == "clear":
-        DB.clear_proxies(u["tg_id"])
-        return await update.message.reply_text("🗑 تم الحذف.", reply_markup=kb_proxy())
-    await update.message.reply_text(px_text(u), parse_mode=ParseMode.HTML,
-                                    reply_markup=kb_proxy())
-
-
-async def px_test(update, u):
+    if not is_admin(u["tg_id"]):
+        return await update.message.reply_text(
+            "🌐 لشراء بروكسي، تواصل مع الأدمن عبر زر شراء بروكسي.",
+            reply_markup=kb_main(u["tg_id"]))
     rows = DB.proxies_of(u["tg_id"])
+    head = f"🌐 <b>بروكسياتك (أدمن)</b> — {len(rows)}/{MAX_PROXIES}\n"
     if not rows:
-        return await update.message.reply_text("لا يوجد بروكسي.", reply_markup=kb_proxy())
-    msg = await update.message.reply_text(f"🧪 فحص {len(rows)}...")
-    items = [{"raw": r["raw"], "host": r["host"], "port": r["port"], "url": r["url"]} for r in rows]
-    res = await PX.validate_many(items)
-    good = sum(1 for _, r in res if r["ok"])
-    by_url = {r["url"]: r["id"] for r in rows}
-    for p, out in res:
-        DB.report_proxy(by_url[p["url"]], out["ok"])
-    await msg.edit_text(f"📊 صالح: <b>{good}</b> · ميت: <b>{len(rows) - good}</b>",
-                        parse_mode=ParseMode.HTML, reply_markup=kb_proxy())
+        text = head + "\nلا يوجد."
+    else:
+        body = "\n".join(
+            f"<code>{i + 1}. {html.escape(r['host'])}:{r['port']}</code> · {r['latency']}ms"
+            for i, r in enumerate(rows[:20])
+        )
+        text = head + "\n" + body
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 # ---------------- رسائل الصابات ----------------
@@ -306,10 +321,9 @@ async def send_3ds(bot, tg_id, r):
 
 async def push_hit(bot, user_tg, r):
     status = r.get("status")
-    # ✅ تحقق: لا ترسل CHARGED إذا message فيه declined
     msg_lower = (r.get("message") or "").lower()
     if status == "CHARGED" and "declin" in msg_lower:
-        return  # تجاهل — تناقض
+        return
     if status == "CHARGED":
         for a in ADMINS:
             await send_charged(bot, a, r)
@@ -1059,60 +1073,49 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await q.edit_message_text("تم الإلغاء.",
                                          reply_markup=kb_main(tg))
     if d == "me":
+        eff = DB.effective(u)
+        exp = time.strftime("%Y-%m-%d", time.localtime(eff["expires_at"])) if eff["expires_at"] else "—"
+        txt = (
+            f"👤 <b>حسابي</b>\n\n"
+            f"🆔 ID: <code>{u['tg_id']}</code>\n"
+            f"👤 الاسم: {html.escape(u.get('first_name') or '—')}\n"
+            f"📛 اليوزر: @{html.escape(u.get('username') or '—')}\n\n"
+            f"💎 <b>الخطة:</b> {eff['plan']}\n"
+            f"🔑 <b>المفتاح:</b> <code>{html.escape(str(eff['key'] or '—'))}</code>\n"
+            f"📅 <b>ينتهي:</b> {exp}\n"
+            f"📱 <b>الأجهزة:</b> {eff['max_devices']}\n"
+            f"🌐 <b>البروكسيات:</b> {DB.count_proxies(u['tg_id'])}\n\n"
+            f"{quota_line(u)}"
+        )
+        purchases = DB.list_purchases(u["tg_id"], limit=5)
+        if purchases:
+            txt += "\n\n🛒 <b>آخر المشتريات:</b>\n"
+            for p in purchases:
+                date = time.strftime("%Y-%m-%d", time.localtime(p["created_at"]))
+                txt += f"  • {p['item_type']} — ${p['amount']:.2f} ({date})\n"
+        return await q.edit_message_text(txt, parse_mode=ParseMode.HTML,
+                                         reply_markup=kb_back())
+    if d == "prices":
         return await q.edit_message_text(
-            f"👤 الخطة: <b>{DB.effective(u)['plan']}</b>\n{quota_line(u)}",
-            parse_mode=ParseMode.HTML, reply_markup=kb_main(tg))
+            await prices_text(), parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📞 تواصل مع الأدمن", url=ADMIN_CONTACT)],
+                [InlineKeyboardButton("🔙 رجوع", callback_data="home")],
+            ]))
+    if d == "buy_proxy":
+        return await q.edit_message_text(
+            await buy_proxy_text(), parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📞 تواصل مع الأدمن", url=ADMIN_CONTACT)],
+                [InlineKeyboardButton("🔙 رجوع", callback_data="home")],
+            ]))
+    if d == "help":
+        return await q.edit_message_text(
+            await help_text(), parse_mode=ParseMode.HTML,
+            reply_markup=kb_back())
     if d == "redeem":
         STATE[tg] = {"step": "redeem"}
         return await q.edit_message_text("🔑 أرسل المفتاح:", reply_markup=kb_cancel())
-    if d == "px":
-        return await q.edit_message_text(px_text(u), parse_mode=ParseMode.HTML,
-                                         reply_markup=kb_proxy())
-    if d == "px_list":
-        return await q.edit_message_text(px_text(u), parse_mode=ParseMode.HTML,
-                                         reply_markup=kb_proxy())
-    if d == "px_test":
-        return await px_test(q, u)
-    if d == "px_status":
-        s = SCRAPER.last_stats()
-        t = SCRAPER.last_run()
-        when = time.strftime("%H:%M:%S", time.localtime(t)) if t else "—"
-        if not s:
-            return await q.edit_message_text("🔄 لم تكتمل أي دورة بعد. انتظر قليلاً.",
-                                             reply_markup=kb_proxy())
-        return await q.edit_message_text(
-            f"🔄 <b>آخر تحديث تلقائي</b> — {when}\n\n"
-            f"📦 خام: {s.get('raw', 0)}\n"
-            f"✅ صالح: {s.get('valid', 0)}\n"
-            f"💾 محفوظ: {s.get('stored', 0)}\n"
-            f"⏱ {s.get('elapsed', 0)}s",
-            parse_mode=ParseMode.HTML, reply_markup=kb_proxy())
-    if d == "px_clear":
-        DB.clear_proxies(tg)
-        return await q.edit_message_text("🗑 تم الحذف.", reply_markup=kb_proxy())
-    if d in ("s_charge", "s_auth", "m_charge", "m_auth"):
-        STATE[tg] = {"step": "site", "mode": d.split("_")[1], "bulk": d[0] == "m"}
-        return await q.edit_message_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
-    if d == "s_braintree":
-        STATE[tg] = {"step": "braintree_card"}
-        return await q.edit_message_text(
-            "💳 أرسل البطاقة (اختياري: بروكسي بعد مسافة):",
-            reply_markup=kb_cancel())
-    if d == "m_braintree":
-        STATE[tg] = {"step": "braintree_file"}
-        return await q.edit_message_text(
-            "📄 أرسل ملف .txt:",
-            reply_markup=kb_cancel())
-    if d == "s_paypal":
-        STATE[tg] = {"step": "paypal_card"}
-        return await q.edit_message_text(
-            "💰 أرسل البطاقة (اختياري: بروكسي بعد مسافة):",
-            reply_markup=kb_cancel())
-    if d == "m_paypal":
-        STATE[tg] = {"step": "paypal_file"}
-        return await q.edit_message_text(
-            "📄 أرسل ملف .txt:",
-            reply_markup=kb_cancel())
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1145,13 +1148,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await run_single_paypal(update, u, card, proxy)
 
     if not st:
-        if "." in t and " " not in t:
-            STATE[tg] = {"step": "card", "mode": "charge", "bulk": False, "site": t}
-            return await update.message.reply_text(f"💳 أرسل البطاقة\n🌐 {html.escape(t)}",
-                                                   parse_mode=ParseMode.HTML,
-                                                   reply_markup=kb_cancel())
-        return await update.message.reply_text("استخدم /chk أو /st أو /pp أو /mchk أو /mst أو /mpp أو /proxy.",
-                                               reply_markup=kb_main(tg))
+        return await update.message.reply_text(
+            "📖 استخدم الأوامر:\n"
+            "• <code>/chk</code> — Shopify\n"
+            "• <code>/st</code> — Braintree\n"
+            "• <code>/pp</code> — PayPal\n"
+            "• <code>/mchk</code> / <code>/mst</code> / <code>/mpp</code> — ملفات\n"
+            "• <code>/me</code> — حسابي\n"
+            "• <code>/redeem</code> — تفعيل مفتاح",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_main(tg))
 
     if st["step"] == "site":
         if " " in t or "." not in t:
@@ -1332,20 +1338,6 @@ async def _store_finder_task(application):
         log.exception("store_finder: خطأ: %s", e)
 
 
-async def start_finder_from_panel(application):
-    global STORE_FINDER_TASK
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        return
-    STORE_FINDER_TASK = application.create_task(_store_finder_task(application))
-
-
-def stop_finder_from_panel():
-    global STORE_FINDER_TASK
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        STORE_FINDER_TASK.cancel()
-        STORE_FINDER_TASK = None
-
-
 async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     global STORE_FINDER_TASK
     if not is_admin(update.effective_user.id):
@@ -1400,7 +1392,7 @@ def main():
         ("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
         ("st", st_cmd), ("mst", mst_cmd),
         ("pp", pp_cmd), ("mpp", mpp_cmd),
-        ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
+        ("redeem", redeem_cmd), ("me", me_cmd), ("proxy", proxy_cmd),
         ("channel", channel), ("ping", ping), ("cancel", cancel),
         ("admin", admin), ("panel", admin),
         ("genkey", genkey), ("keys", keys_cmd),
