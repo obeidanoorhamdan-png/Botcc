@@ -1,4 +1,8 @@
-"""بوت فحص بطاقات شوبيفاي + Stripe — نسخة احترافية نهائية."""
+"""بوت فحص بطاقات شوبيفاي + Stripe — نسخة احترافية نهائية.
+- فحص متوازي للمستخدمين المتعددين
+- المجاني: 20 ثانية بين كل فحص
+- المدفوع: بلا مهلة
+"""
 import asyncio
 import html
 import io
@@ -26,20 +30,28 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(
 log = logging.getLogger("bot")
 
 TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/ObeidaTrading")
-CHANNEL_NAME = os.getenv("CHANNEL_NAME", "𝙊𝘽𝙀𝙄𝘿𝘼 𝘾𝙝𝙚𝙘𝙠𝙚𝙧")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/YourChannel")
+CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-CONC = int(os.getenv("MAX_CONCURRENT", "3"))
-COOL = int(os.getenv("COOLDOWN", "10"))
-MAX_CARDS = int(os.getenv("MAX_CARDS", "200000"))
-MAX_PROXIES = int(os.getenv("MAX_PROXIES", "600"))
+CONC = int(os.getenv("MAX_CONCURRENT", "20"))       # ← رفعناه من 3 إلى 20
+COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))   # ← المجاني 20 ثانية
+COOL_PRO = int(os.getenv("COOLDOWN_PRO", "0"))      # ← المدفوع بلا مهلة
+MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
+MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
 BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
 STARTED = time.time()
 
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
-STRIPE = SE.StripeAuth()
+
+# ← كشف تلقائي لاسم الكلاس في stripe_engine
+if hasattr(SE, "StripeAuth"):
+    STRIPE = SE.StripeAuth()
+elif hasattr(SE, "StripeChecker"):
+    STRIPE = SE.StripeChecker()
+else:
+    raise ImportError("stripe_engine.py يجب أن يحتوي StripeAuth أو StripeChecker")
 
 STORE_FINDER_TASK = None
 
@@ -90,7 +102,6 @@ def normalize_card(raw):
 
 # ---------------- UI ----------------
 def kb_main(uid=None):
-    """أزرار /start — مع زر لوحة الأدمن إذا كان المستخدم أدمن."""
     buttons = [
         [InlineKeyboardButton("🔎 Shopify", callback_data="s_charge"),
          InlineKeyboardButton("🎯 Stripe", callback_data="s_stripe")],
@@ -103,7 +114,6 @@ def kb_main(uid=None):
         [InlineKeyboardButton("📢 القناة", url=CHANNEL_URL),
          InlineKeyboardButton("🔑 تفعيل مفتاح", callback_data="redeem")],
     ]
-    # ✅ زر لوحة الأدمن يظهر للأدمن فقط
     if uid is not None and uid in ADMINS:
         buttons.append([
             InlineKeyboardButton("🛠 لوحة الأدمن", callback_data="adm_home")
@@ -373,8 +383,13 @@ async def do_check(card, site, mode, tg):
     return last
 
 
-def cool(uid):
-    left = int(COOL - (time.time() - LAST.get(uid, 0)))
+def cool(uid, plan="free"):
+    """المجاني: 20 ثانية. المدفوع: بلا مهلة."""
+    cooldown = COOL_PRO if plan == "pro" else COOL_FREE
+    if cooldown <= 0:
+        LAST[uid] = time.time()
+        return 0
+    left = int(cooldown - (time.time() - LAST.get(uid, 0)))
     if left > 0:
         return left
     LAST[uid] = time.time()
@@ -382,13 +397,16 @@ def cool(uid):
 
 
 async def gate(update, u, n):
-    if (l := cool(u["tg_id"])):
-        await update.message.reply_text(f"⏳ انتظر {l} ثانية.")
-        return None
+    eff = DB.effective(u)
+    plan = eff["plan"]
+    # المجاني فقط له cooldown
+    if plan == "free":
+        if (l := cool(u["tg_id"], "free")):
+            await update.message.reply_text(f"⏳ انتظر {l} ثانية.")
+            return None
     rem = DB.remaining(u)
     if rem is not None and rem <= 0:
-        eff = DB.effective(u)
-        lim = DB.PRO_DAILY if eff["plan"] == "pro" else DB.FREE_DAILY
+        lim = DB.PRO_DAILY if plan == "pro" else DB.FREE_DAILY
         await update.message.reply_text(
             f"🚫 انتهت كوتا اليوم ({lim}).\n🔑 فعّل مفتاح عبر /redeem",
             reply_markup=kb_main(u["tg_id"]))
@@ -557,14 +575,42 @@ async def run_single_stripe(update, u, card, proxy_url):
         return
     BUSY.add(u["tg_id"])
     try:
-        m = await update.message.reply_text(
-            f"🎯 فحص Stripe {html.escape(mask(card))}...",
-            parse_mode=ParseMode.HTML)
         p = SE.parse_card(card)
         if not p:
-            return await m.edit_text("❌ صيغة البطاقة غير صالحة.")
-        r = await STRIPE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
-                               proxy=proxy_url, log=log.info)
+            return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
+
+        m = await update.message.reply_text(
+            f"🎯 <b>Stripe Auth</b>\n"
+            f"💳 <code>{html.escape(mask(card))}</code>\n"
+            f"⏱ جاري الفحص...",
+            parse_mode=ParseMode.HTML)
+
+        # تحديث تقدم كل 15 ثانية
+        async def progress_updater():
+            secs = 0
+            while True:
+                await asyncio.sleep(15)
+                secs += 15
+                try:
+                    await m.edit_text(
+                        f"🎯 <b>Stripe Auth</b>\n"
+                        f"💳 <code>{html.escape(mask(card))}</code>\n"
+                        f"⏱ {secs}s...",
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+
+        prog_task = asyncio.create_task(progress_updater())
+        try:
+            r = await STRIPE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                                   proxy=proxy_url, log=log.info)
+        finally:
+            prog_task.cancel()
+            try:
+                await prog_task
+            except asyncio.CancelledError:
+                pass
+
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
                           parse_mode=ParseMode.HTML,
