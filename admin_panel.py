@@ -21,9 +21,10 @@ def kb_admin_main():
         [InlineKeyboardButton("🔑 المفاتيح", callback_data="adm_keys"),
          InlineKeyboardButton("🌐 البروكسيات", callback_data="adm_proxies")],
         [InlineKeyboardButton("🏪 باحث المتاجر", callback_data="adm_finder"),
-         InlineKeyboardButton("📢 البث", callback_data="adm_broadcast")],
-        [InlineKeyboardButton("🔄 تحديث", callback_data="adm_refresh"),
-         InlineKeyboardButton("❌ إغلاق", callback_data="adm_close")],
+         InlineKeyboardButton("🛒 المشتريات", callback_data="adm_purchases")],
+        [InlineKeyboardButton("📢 البث", callback_data="adm_broadcast"),
+         InlineKeyboardButton("🔄 تحديث", callback_data="adm_refresh")],
+        [InlineKeyboardButton("❌ إغلاق", callback_data="adm_close")],
     ])
 
 
@@ -61,6 +62,15 @@ def kb_admin_finder():
     ])
 
 
+def kb_admin_purchases():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 آخر 20", callback_data="adm_purchases_list")],
+        [InlineKeyboardButton("💰 المدفوعة", callback_data="adm_purchases_paid")],
+        [InlineKeyboardButton("⏳ المعلقة", callback_data="adm_purchases_pending")],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="adm_home")],
+    ])
+
+
 def kb_admin_broadcast():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 بث للجميع", callback_data="adm_bc_all")],
@@ -79,18 +89,35 @@ def txt_admin_main():
     sc_line = (f"خام: {sc.get('raw', 0)} · صالح: {sc.get('valid', 0)} · "
                f"محفوظ: {sc.get('stored', 0)}") if sc else "لم تكتمل دورة"
 
+    purchases_count = len(DB.all_purchases(limit=1000))
+    pending = sum(1 for p in DB.all_purchases(limit=1000) if p["status"] == "pending")
+
     return (
         f"<b>🛠 لوحة تحكم الأدمن</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👥 المستخدمون: <b>{s['users']}</b> · 💎 مدفوع: <b>{s['pro']}</b>\n"
         f"🔑 المفاتيح: <b>{s['keys']}</b>\n"
         f"🌐 البروكسيات: <b>{s['proxies']}</b>\n"
+        f"🛒 المشتريات: <b>{purchases_count}</b> · ⏳ معلقة: <b>{pending}</b>\n"
         f"📊 اليوم: <b>{s['today']}</b> بطاقة\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🔄 البروكسي: {sc_line}\n"
         f"🏪 باحث المتاجر: {sf_status}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🕐 {time.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+
+
+def txt_admin_users():
+    s = DB.stats()
+    users = DB.all_users()
+    return (
+        f"<b>👥 المستخدمون</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"إجمالي: <b>{s['users']}</b>\n"
+        f"مدفوع: <b>{s['pro']}</b>\n"
+        f"مجاني: <b>{s['users'] - s['pro']}</b>\n"
+        f"نشط اليوم: <b>{s['today'] and '?'}</b>"
     )
 
 
@@ -151,8 +178,27 @@ def txt_admin_finder():
     return "\n".join(lines)
 
 
+def txt_admin_purchases(limit=20, status_filter=None):
+    purchases = DB.all_purchases(limit=200)
+    if status_filter:
+        purchases = [p for p in purchases if p["status"] == status_filter]
+    if not purchases:
+        return "🛒 <b>المشتريات</b>\n\nلا مشتريات."
+
+    lines = [f"<b>🛒 المشتريات ({len(purchases)})</b>\n━━━━━━━━━━━━━━━━━━━━"]
+    for p in purchases[:limit]:
+        user = DB.get_user(p["tg_id"])
+        uname = f"@{user['username']}" if user and user.get("username") else str(p["tg_id"])
+        date = time.strftime("%Y-%m-%d", time.localtime(p["created_at"]))
+        icon = "💰" if p["status"] == "paid" else "⏳"
+        lines.append(
+            f"{icon} <code>#{p['id']}</code> · {p['item_type']}:{p['item_id'] or '-'}\n"
+            f"   👤 {html.escape(uname)} · ${p['amount']:.2f} · {date}"
+        )
+    return "\n".join(lines)
+
+
 def _finder_running() -> bool:
-    """يعتمد على متغير عام في main.py."""
     try:
         import main
         return bool(main.STORE_FINDER_TASK and not main.STORE_FINDER_TASK.done())
@@ -166,7 +212,6 @@ async def handle_admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     d = q.data
 
-    # تحقق أن المرسل أدمن
     import main
     if q.from_user.id not in main.ADMINS:
         return await q.answer("❌ غير مصرح.", show_alert=True)
@@ -190,15 +235,9 @@ async def handle_admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     # ── المستخدمون ──
     if d == "adm_users":
-        users = DB.all_users()
-        s = DB.stats()
         return await q.edit_message_text(
-            f"<b>👥 المستخدمون</b>\n\n"
-            f"إجمالي: <b>{s['users']}</b>\n"
-            f"مدفوع: <b>{s['pro']}</b>\n"
-            f"مجاني: <b>{s['users'] - s['pro']}</b>\n"
-            f"نشط اليوم: <b>{s['today'] and '?'}</b>",
-            parse_mode=ParseMode.HTML, reply_markup=kb_admin_back())
+            txt_admin_users(), parse_mode=ParseMode.HTML,
+            reply_markup=kb_admin_back())
 
     # ── المفاتيح ──
     if d == "adm_keys":
@@ -271,7 +310,6 @@ async def handle_admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d == "adm_finder_start":
         if _finder_running():
             return await q.answer("⚠️ يعمل بالفعل.", show_alert=True)
-        # نشغل من main
         await main.start_finder_from_panel(ctx.application)
         return await q.edit_message_text(
             "✅ بدأ باحث المتاجر.\nستصلك المتاجر الصالحة هنا.",
@@ -305,6 +343,29 @@ async def handle_admin_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await q.edit_message_text(
             "لا متاجر محفوظة بعد.",
             reply_markup=kb_admin_finder())
+
+    # ── المشتريات ──
+    if d == "adm_purchases":
+        return await q.edit_message_text(
+            txt_admin_purchases(limit=10), parse_mode=ParseMode.HTML,
+            reply_markup=kb_admin_purchases())
+
+    if d == "adm_purchases_list":
+        return await q.edit_message_text(
+            txt_admin_purchases(limit=20), parse_mode=ParseMode.HTML,
+            reply_markup=kb_admin_purchases())
+
+    if d == "adm_purchases_paid":
+        return await q.edit_message_text(
+            txt_admin_purchases(limit=20, status_filter="paid"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_admin_purchases())
+
+    if d == "adm_purchases_pending":
+        return await q.edit_message_text(
+            txt_admin_purchases(limit=20, status_filter="pending"),
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_admin_purchases())
 
     # ── البث ──
     if d == "adm_broadcast":
