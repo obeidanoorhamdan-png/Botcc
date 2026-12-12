@@ -1,4 +1,4 @@
-"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية + لوحة أدمن أزرار."""
+"""بوت فحص بطاقات شوبيفاي + Stripe Auth — نسخة احترافية نهائية."""
 import asyncio
 import html
 import io
@@ -19,6 +19,7 @@ import db as DB
 import px as PX
 import scraper as SCRAPER
 import store_finder as SF
+import stripe_auth as SA
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -38,6 +39,7 @@ STARTED = time.time()
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
+STRIPE = SA.StripeAuth()
 
 STORE_FINDER_TASK = None
 
@@ -89,10 +91,12 @@ def normalize_card(raw):
 # ---------------- UI ----------------
 def kb_main():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔎 فحص بطاقة", callback_data="s_charge"),
-         InlineKeyboardButton("⚡ فحص سريع", callback_data="s_auth")],
-        [InlineKeyboardButton("📄 فحص ملف", callback_data="m_charge"),
-         InlineKeyboardButton("🗂 ملف سريع", callback_data="m_auth")],
+        [InlineKeyboardButton("🔎 Shopify", callback_data="s_charge"),
+         InlineKeyboardButton("🎯 Stripe", callback_data="s_stripe")],
+        [InlineKeyboardButton("📄 Shopify ملف", callback_data="m_charge"),
+         InlineKeyboardButton("🗂 Stripe ملف", callback_data="m_stripe")],
+        [InlineKeyboardButton("⚡ Shopify سريع", callback_data="s_auth"),
+         InlineKeyboardButton("🗂 Shopify سريع ملف", callback_data="m_auth")],
         [InlineKeyboardButton("🌐 البروكسيات", callback_data="px"),
          InlineKeyboardButton("👤 حسابي", callback_data="me")],
         [InlineKeyboardButton("📢 القناة", url=CHANNEL_URL),
@@ -115,13 +119,15 @@ def kb_proxy():
 
 
 WELCOME = (
-    "<b>🤖 بوت فحص بطاقات شوبيفاي</b>\n"
+    "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
-    "🔎 <b>/chk</b> — بطاقة واحدة\n"
-    "📄 <b>/mchk</b> — ملف .txt\n"
+    "🔎 <b>/chk</b> — Shopify بطاقة\n"
+    "🎯 <b>/st</b> — Stripe بطاقة\n"
+    "📄 <b>/mchk</b> — Shopify ملف\n"
+    "🗂 <b>/mst</b> — Stripe ملف\n"
     "🌐 <b>/proxy</b> — إدارة البروكسيات\n"
     "🔑 <b>/redeem</b> — تفعيل مفتاح\n\n"
-    f"🎁 المجاني: <b>{DB.FREE_DAILY}</b> بطاقة/يوم · المدفوع: <b>{DB.PRO_DAILY}</b>"
+    f"🎁 المجاني: <b>{DB.FREE_DAILY}</b>/يوم · المدفوع: <b>{DB.PRO_DAILY}</b>"
 )
 
 
@@ -533,6 +539,162 @@ async def run_bulk(update, u, site, raw, mode):
             caption=f"✅ {len(hits)} صابة — {CREDIT}")
 
 
+# ---------------- Stripe single/bulk ----------------
+async def run_single_stripe(update, u, card, proxy_url):
+    if not await gate(update, u, 1):
+        return
+    BUSY.add(u["tg_id"])
+    try:
+        m = await update.message.reply_text(
+            f"🎯 فحص Stripe {html.escape(SA.mask(card))}...",
+            parse_mode=ParseMode.HTML)
+        p = SA.parse_card(card)
+        if not p:
+            return await m.edit_text("❌ صيغة البطاقة غير صالحة.")
+        r = await STRIPE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                               proxy=proxy_url, log=log.info)
+        DB.add_usage(u["tg_id"], 1)
+        await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
+                          parse_mode=ParseMode.HTML, reply_markup=kb_main(),
+                          disable_web_page_preview=True)
+        await push_hit(update.get_bot(), u["tg_id"], r)
+    finally:
+        BUSY.discard(u["tg_id"])
+
+
+async def run_bulk_stripe(update, u, raw, proxy_url):
+    lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
+    cards, seen, bad = [], set(), 0
+    for l in lines:
+        p = SA.parse_card(l)
+        if not p:
+            bad += 1
+            continue
+        if p["cc"] in seen:
+            continue
+        seen.add(p["cc"])
+        cards.append(p)
+    if not cards:
+        return await update.message.reply_text("❌ لا بطاقات صالحة.")
+
+    allowed = await gate(update, u, len(cards))
+    if not allowed:
+        return
+    note = ""
+    if allowed < len(cards):
+        note = f"\n⚠️ الكوتا تسمح بـ{allowed} فقط."
+        cards = cards[:allowed]
+    if len(cards) > MAX_CARDS:
+        cards = cards[:MAX_CARDS]
+        note += f"\n⚠️ الحد {MAX_CARDS}."
+
+    tg = u["tg_id"]
+    bot = update.get_bot()
+    BUSY.add(tg)
+    total = len(cards)
+
+    msg = await update.message.reply_text(
+        f"🎯 <b>Stripe Auth — {total} بطاقة</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"⏱ بانتظار أول نتيجة...{note}",
+        parse_mode=ParseMode.HTML)
+
+    res, done, last, t0 = [], 0, 0.0, time.time()
+
+    async def one(c):
+        try:
+            return await asyncio.wait_for(
+                STRIPE.check(c["cc"], c["mm"], c["yy"], c["cvv"],
+                             proxy=proxy_url, log=log.info), 150)
+        except asyncio.TimeoutError:
+            return {"status": "ERROR", "message": "مهلة", "card": SA.mask(c["cc"]),
+                    "elapsed": 150, "proxy": proxy_url or "direct",
+                    "site": "cucciobeauty.co.uk"}
+        except Exception as e:
+            return {"status": "ERROR", "message": f"{type(e).__name__}",
+                    "card": SA.mask(c["cc"]), "elapsed": 0,
+                    "proxy": proxy_url or "direct",
+                    "site": "cucciobeauty.co.uk"}
+
+    tasks = [asyncio.create_task(one(c)) for c in cards]
+    try:
+        for f in asyncio.as_completed(tasks):
+            r = await f
+            res.append(r)
+            done += 1
+            DB.add_usage(tg, 1)
+
+            if r["status"] in ("CHARGED", "LIVE", "3DS"):
+                await push_hit(bot, tg, r)
+
+            now = time.time()
+            if (now - last >= 4 and done < total) or done == total:
+                last = now
+                c = {}
+                for x in res:
+                    c[x["status"]] = c.get(x["status"], 0) + 1
+                pct = int(done / total * 100) if total else 0
+                elapsed = now - t0
+                speed = done / elapsed if elapsed > 0 else 0
+                eta = int((total - done) / speed) if speed > 0 else 0
+
+                board = (
+                    f"🎯 <b>Stripe Auth</b> — {done}/{total}\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"{progress_bar(done, total)} {pct}%\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"✅ CHARGED  · {c.get('CHARGED', 0)}\n"
+                    f"⚡ LIVE      · {c.get('LIVE', 0)}\n"
+                    f"🔐 3DS       · {c.get('3DS', 0)}\n"
+                    f"❌ DECLINED  · {c.get('DECLINED', 0)}\n"
+                    f"🛠 ERROR     · {c.get('ERROR', 0)}\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"⚡ {speed:.1f}/s · ⏱ متبقي ~{eta}s\n"
+                    f"🕐 {int(elapsed)}s / {total} بطاقة"
+                )
+                try:
+                    await msg.edit_text(board, parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+
+            if now - t0 > BULK_TIMEOUT:
+                for t in tasks:
+                    t.cancel()
+                break
+    finally:
+        BUSY.discard(tg)
+
+    hits = [r for r in res if r["status"] in ("CHARGED", "LIVE", "3DS")]
+    c = {}
+    err_reasons = {}
+    for x in res:
+        c[x["status"]] = c.get(x["status"], 0) + 1
+        if x["status"] == "ERROR":
+            reason = (x.get("message") or "?")[:40]
+            err_reasons[reason] = err_reasons.get(reason, 0) + 1
+    summary = f"<b>🎯 Stripe Auth — خلاصة</b> — {total}\n" + " · ".join(
+        f"{ICONS.get(k, '❔')} {k}: <b>{v}</b>" for k, v in sorted(c.items()))
+    if bad:
+        summary += f"\nسطور خربانة: {bad}"
+    if err_reasons:
+        summary += "\n\n❌ <b>أسباب الفشل:</b>\n"
+        for reason, cnt in sorted(err_reasons.items(), key=lambda x: -x[1])[:5]:
+            summary += f"  • {html.escape(reason)}: <b>{cnt}</b>\n"
+    await msg.edit_text(summary, parse_mode=ParseMode.HTML, reply_markup=kb_main())
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if hits:
+        body = "\n".join(
+            f"{r['card']}|{r['status']}|{r.get('message') or '-'}"
+            for r in hits
+        )
+        await update.message.reply_document(
+            document=io.BytesIO(body.encode()),
+            filename=f"stripe_hits_{stamp}.txt",
+            caption=f"✅ {len(hits)} صابة Stripe — {CREDIT}")
+
+
+# ---------------- commands ----------------
 async def chk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
@@ -566,12 +728,39 @@ async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=kb_cancel())
 
 
+async def st_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = DB.sync_user(update.effective_user)
+    a = ctx.args
+    if len(a) >= 1:
+        card = a[0]
+        proxy = a[1] if len(a) > 1 else None
+        return await run_single_stripe(update, u, card, proxy)
+    STATE[u["tg_id"]] = {"step": "stripe_card"}
+    await update.message.reply_text(
+        "💳 أرسل البطاقة (اختياري: بروكسي بعد مسافة)\n"
+        "مثال: <code>5143...|04|30|340</code>",
+        parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
+
+
+async def mst_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = DB.sync_user(update.effective_user)
+    st = {"step": "stripe_file"}
+    if ctx.args:
+        st["proxy"] = ctx.args[0]
+        STATE[u["tg_id"]] = st
+        return await update.message.reply_text("📄 أرسل ملف .txt",
+                                               reply_markup=kb_cancel())
+    STATE[u["tg_id"]] = st
+    await update.message.reply_text(
+        "📄 أرسل ملف .txt\n(اختياري: مرر بروكسي كأول وسيط)",
+        reply_markup=kb_cancel())
+
+
 # ---------------- router ----------------
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     d = q.data
 
-    # لوحة الأدمن
     if d.startswith("adm_"):
         return await ADM.handle_admin_callback(update, ctx)
 
@@ -622,6 +811,16 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d in ("s_charge", "s_auth", "m_charge", "m_auth"):
         STATE[tg] = {"step": "site", "mode": d.split("_")[1], "bulk": d[0] == "m"}
         return await q.edit_message_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
+    if d == "s_stripe":
+        STATE[tg] = {"step": "stripe_card"}
+        return await q.edit_message_text(
+            "💳 أرسل البطاقة (اختياري: بروكسي بعد مسافة):",
+            reply_markup=kb_cancel())
+    if d == "m_stripe":
+        STATE[tg] = {"step": "stripe_file"}
+        return await q.edit_message_text(
+            "📄 أرسل ملف .txt:",
+            reply_markup=kb_cancel())
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -639,13 +838,20 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
                                                reply_markup=kb_main())
 
+    if st and st["step"] == "stripe_card":
+        STATE.pop(tg, None)
+        parts = t.split(None, 1)
+        card = parts[0]
+        proxy = parts[1] if len(parts) > 1 else None
+        return await run_single_stripe(update, u, card, proxy)
+
     if not st:
         if "." in t and " " not in t:
             STATE[tg] = {"step": "card", "mode": "charge", "bulk": False, "site": t}
             return await update.message.reply_text(f"💳 أرسل البطاقة\n🌐 {html.escape(t)}",
                                                    parse_mode=ParseMode.HTML,
                                                    reply_markup=kb_cancel())
-        return await update.message.reply_text("استخدم /chk أو /mchk أو /proxy.",
+        return await update.message.reply_text("استخدم /chk أو /st أو /mchk أو /mst أو /proxy.",
                                                reply_markup=kb_main())
 
     if st["step"] == "site":
@@ -672,21 +878,25 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     st = STATE.get(tg)
     if tg in BUSY:
         return await update.message.reply_text("⏳ مشغول.")
-    if not st or st["step"] != "file":
-        return await update.message.reply_text("ابدأ من /mchk.")
+    if not st or st["step"] not in ("file", "stripe_file"):
+        return await update.message.reply_text("ابدأ من /mchk أو /mst.")
     if not (doc.file_name or "").lower().endswith((".txt", ".csv")):
         return await update.message.reply_text("❌ ملف .txt فقط")
     if doc.file_size and doc.file_size > 5 * 1024 * 1024:
         return await update.message.reply_text("❌ أكبر من 5MB")
 
     raw = (await (await doc.get_file()).download_as_bytearray()).decode("utf-8", "ignore")
+    proxy = st.get("proxy")
     STATE.pop(tg, None)
+
+    if st["step"] == "stripe_file":
+        return await run_bulk_stripe(update, u, raw, proxy)
+
     await run_bulk(update, u, st["site"], raw, st["mode"])
 
 
 # ---------------- admin commands ----------------
 async def admin(update: Update, _):
-    """يفتح لوحة الأزرار."""
     if not is_admin(update.effective_user.id):
         return
     await update.message.reply_text(
@@ -760,7 +970,6 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def broadcast_pro(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """بث للمدفوعين فقط."""
     if not is_admin(update.effective_user.id):
         return
     txt = update.message.text.partition(" ")[2]
@@ -780,7 +989,6 @@ async def broadcast_pro(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def broadcast_free(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """بث للمجانيين فقط."""
     if not is_admin(update.effective_user.id):
         return
     txt = update.message.text.partition(" ")[2]
@@ -801,7 +1009,6 @@ async def broadcast_free(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- store_finder ----------------
 async def _store_finder_task(application):
-    """يشغّل باحث المتاجر في الخلفية ويرسل للأدمن."""
     async def send_to_admins(text):
         for admin_id in ADMINS:
             try:
@@ -824,7 +1031,6 @@ async def _store_finder_task(application):
 
 
 async def start_finder_from_panel(application):
-    """تُستدعى من لوحة الأدمن."""
     global STORE_FINDER_TASK
     if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
         return
@@ -832,7 +1038,6 @@ async def start_finder_from_panel(application):
 
 
 def stop_finder_from_panel():
-    """تُستدعى من لوحة الأدمن."""
     global STORE_FINDER_TASK
     if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
         STORE_FINDER_TASK.cancel()
@@ -891,6 +1096,7 @@ def main():
          .build())
     for name, fn in [
         ("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
+        ("st", st_cmd), ("mst", mst_cmd),
         ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
         ("channel", channel), ("ping", ping), ("cancel", cancel),
         ("admin", admin), ("panel", admin),
