@@ -1,4 +1,4 @@
-"""بوت فحص بطاقات شوبيفاي + Stripe — نسخة احترافية نهائية.
+"""بوت فحص بطاقات Shopify + Braintree — نسخة احترافية نهائية.
 - فحص متوازي للمستخدمين المتعددين
 - المجاني: 20 ثانية بين كل فحص
 - المدفوع: بلا مهلة
@@ -19,11 +19,11 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from werkzeug.serving import make_server
 
 import admin_panel as ADM
+import braintree_engine as BE
 import db as DB
 import px as PX
 import scraper as SCRAPER
 import store_finder as SF
-import stripe_engine as SE
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -33,9 +33,9 @@ TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/YourChannel")
 CHANNEL_NAME = os.getenv("CHANNEL_NAME", "قناتي")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-CONC = int(os.getenv("MAX_CONCURRENT", "20"))       # ← رفعناه من 3 إلى 20
-COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))   # ← المجاني 20 ثانية
-COOL_PRO = int(os.getenv("COOLDOWN_PRO", "0"))      # ← المدفوع بلا مهلة
+CONC = int(os.getenv("MAX_CONCURRENT", "20"))
+COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))
+COOL_PRO = int(os.getenv("COOLDOWN_PRO", "0"))
 MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
 MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
 BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
@@ -44,14 +44,7 @@ STARTED = time.time()
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
-
-# ← كشف تلقائي لاسم الكلاس في stripe_engine
-if hasattr(SE, "StripeAuth"):
-    STRIPE = SE.StripeAuth()
-elif hasattr(SE, "StripeChecker"):
-    STRIPE = SE.StripeChecker()
-else:
-    raise ImportError("stripe_engine.py يجب أن يحتوي StripeAuth أو StripeChecker")
+BRAINTREE = BE.BraintreeChecker()
 
 STORE_FINDER_TASK = None
 
@@ -78,7 +71,6 @@ def is_admin(uid):
     return uid in ADMINS
 
 
-# ---------------- تطبيع البطاقة ----------------
 def normalize_card(raw):
     if not raw:
         return raw
@@ -104,9 +96,9 @@ def normalize_card(raw):
 def kb_main(uid=None):
     buttons = [
         [InlineKeyboardButton("🔎 Shopify", callback_data="s_charge"),
-         InlineKeyboardButton("🎯 Stripe", callback_data="s_stripe")],
+         InlineKeyboardButton("💳 Braintree $1", callback_data="s_braintree")],
         [InlineKeyboardButton("📄 Shopify ملف", callback_data="m_charge"),
-         InlineKeyboardButton("🗂 Stripe ملف", callback_data="m_stripe")],
+         InlineKeyboardButton("🗂 Braintree ملف", callback_data="m_braintree")],
         [InlineKeyboardButton("⚡ Shopify سريع", callback_data="s_auth"),
          InlineKeyboardButton("🗂 Shopify سريع ملف", callback_data="m_auth")],
         [InlineKeyboardButton("🌐 البروكسيات", callback_data="px"),
@@ -115,9 +107,7 @@ def kb_main(uid=None):
          InlineKeyboardButton("🔑 تفعيل مفتاح", callback_data="redeem")],
     ]
     if uid is not None and uid in ADMINS:
-        buttons.append([
-            InlineKeyboardButton("🛠 لوحة الأدمن", callback_data="adm_home")
-        ])
+        buttons.append([InlineKeyboardButton("🛠 لوحة الأدمن", callback_data="adm_home")])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -139,9 +129,9 @@ WELCOME = (
     "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
     "🔎 <b>/chk</b> — Shopify بطاقة\n"
-    "🎯 <b>/st</b> — Stripe بطاقة\n"
+    "💳 <b>/st</b> — Braintree $1 بطاقة\n"
     "📄 <b>/mchk</b> — Shopify ملف\n"
-    "🗂 <b>/mst</b> — Stripe ملف\n"
+    "🗂 <b>/mst</b> — Braintree ملف\n"
     "🌐 <b>/proxy</b> — إدارة البروكسيات\n"
     "🔑 <b>/redeem</b> — تفعيل مفتاح\n\n"
     f"🎁 المجاني: <b>{DB.FREE_DAILY}</b>/يوم · المدفوع: <b>{DB.PRO_DAILY}</b>"
@@ -279,10 +269,10 @@ async def send_charged(bot, tg_id, r):
 async def send_live(bot, tg_id, r):
     txt = (
         "╔════════════════════════╗\n"
-        "║  ⚡ <b>LIVE — البطاقة حية</b>  ║\n"
+        "║  ⚡ <b>APPROVED</b>              ║\n"
         "╚════════════════════════╝\n\n"
         f"💳 <code>{html.escape(r['card'])}</code>\n"
-        f"📝 {html.escape((r.get('message') or 'Card is live')[:120])}\n\n"
+        f"📝 {html.escape((r.get('message') or 'Approved')[:120])}\n\n"
         f"⏱ {r.get('elapsed', 0)}s · 🔌 {_hide_proxy(r.get('proxy'))}"
     )
     try:
@@ -314,7 +304,7 @@ async def push_hit(bot, user_tg, r):
         for a in ADMINS:
             await send_charged(bot, a, r)
             await asyncio.sleep(0.2)
-    elif status == "LIVE":
+    elif status in ("APPROVED", "LIVE"):
         await send_live(bot, user_tg, r)
         for a in ADMINS:
             if a != user_tg:
@@ -329,8 +319,8 @@ async def push_hit(bot, user_tg, r):
 
 
 # ---------------- check ----------------
-ICONS = {"CHARGED": "✅", "LIVE": "⚡", "3DS": "🔐", "DECLINED": "❌",
-         "UNKNOWN": "⚠️", "ERROR": "🛠"}
+ICONS = {"CHARGED": "✅", "APPROVED": "⚡", "LIVE": "⚡", "3DS": "🔐",
+         "DECLINED": "❌", "UNKNOWN": "⚠️", "ERROR": "🛠"}
 
 NET_ERRORS = ("Timeout", "ConnectError", "ProxyError", "ReadError",
               "RemoteProtocolError", "مهلة", "ConnectTimeout")
@@ -384,7 +374,6 @@ async def do_check(card, site, mode, tg):
 
 
 def cool(uid, plan="free"):
-    """المجاني: 20 ثانية. المدفوع: بلا مهلة."""
     cooldown = COOL_PRO if plan == "pro" else COOL_FREE
     if cooldown <= 0:
         LAST[uid] = time.time()
@@ -399,7 +388,6 @@ def cool(uid, plan="free"):
 async def gate(update, u, n):
     eff = DB.effective(u)
     plan = eff["plan"]
-    # المجاني فقط له cooldown
     if plan == "free":
         if (l := cool(u["tg_id"], "free")):
             await update.message.reply_text(f"⏳ انتظر {l} ثانية.")
@@ -489,7 +477,7 @@ async def run_bulk(update, u, site, raw, mode):
             done += 1
             DB.add_usage(tg, 1)
 
-            if r["status"] in ("CHARGED", "LIVE", "3DS"):
+            if r["status"] in ("CHARGED", "APPROVED", "LIVE", "3DS"):
                 await push_hit(bot, tg, r)
 
             now = time.time()
@@ -503,7 +491,7 @@ async def run_bulk(update, u, site, raw, mode):
                 speed = done / elapsed if elapsed > 0 else 0
                 eta = int((total - done) / speed) if speed > 0 else 0
 
-                hits = [x for x in res if x["status"] in ("CHARGED", "LIVE", "3DS")]
+                hits = [x for x in res if x["status"] in ("CHARGED", "APPROVED", "LIVE", "3DS")]
                 hits_lines = ""
                 for x in hits[-3:]:
                     ic = ICONS.get(x["status"], "❔")
@@ -517,7 +505,7 @@ async def run_bulk(update, u, site, raw, mode):
                     f"{progress_bar(done, total)} {pct}%\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"✅ CHARGED  · {c.get('CHARGED', 0)}\n"
-                    f"⚡ LIVE      · {c.get('LIVE', 0)}\n"
+                    f"⚡ APPROVED · {c.get('APPROVED', 0) + c.get('LIVE', 0)}\n"
                     f"🔐 3DS       · {c.get('3DS', 0)}\n"
                     f"❌ DECLINED  · {c.get('DECLINED', 0)}\n"
                     f"🛠 ERROR     · {c.get('ERROR', 0) + c.get('UNKNOWN', 0)}\n"
@@ -539,7 +527,7 @@ async def run_bulk(update, u, site, raw, mode):
     finally:
         BUSY.discard(tg)
 
-    hits = [r for r in res if r["status"] in ("CHARGED", "LIVE", "3DS")]
+    hits = [r for r in res if r["status"] in ("CHARGED", "APPROVED", "LIVE", "3DS")]
     c = {}
     err_reasons = {}
     for x in res:
@@ -569,23 +557,28 @@ async def run_bulk(update, u, site, raw, mode):
             caption=f"✅ {len(hits)} صابة — {CREDIT}")
 
 
-# ---------------- Stripe single/bulk ----------------
-async def run_single_stripe(update, u, card, proxy_url):
+# ---------------- Braintree single/bulk ----------------
+async def run_single_braintree(update, u, card, proxy_url):
     if not await gate(update, u, 1):
         return
     BUSY.add(u["tg_id"])
     try:
-        p = SE.parse_card(card)
+        p = BE.parse_card(card)
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
 
+        if not proxy_url:
+            rows = DB.proxies_of(u["tg_id"])
+            if rows:
+                px = PX.POOL.next(u["tg_id"], rows)
+                proxy_url = px["url"] if px else None
+
         m = await update.message.reply_text(
-            f"🎯 <b>Stripe Auth</b>\n"
+            f"💳 <b>Braintree $1</b>\n"
             f"💳 <code>{html.escape(mask(card))}</code>\n"
             f"⏱ جاري الفحص...",
             parse_mode=ParseMode.HTML)
 
-        # تحديث تقدم كل 15 ثانية
         async def progress_updater():
             secs = 0
             while True:
@@ -593,7 +586,7 @@ async def run_single_stripe(update, u, card, proxy_url):
                 secs += 15
                 try:
                     await m.edit_text(
-                        f"🎯 <b>Stripe Auth</b>\n"
+                        f"💳 <b>Braintree $1</b>\n"
                         f"💳 <code>{html.escape(mask(card))}</code>\n"
                         f"⏱ {secs}s...",
                         parse_mode=ParseMode.HTML)
@@ -602,8 +595,8 @@ async def run_single_stripe(update, u, card, proxy_url):
 
         prog_task = asyncio.create_task(progress_updater())
         try:
-            r = await STRIPE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
-                                   proxy=proxy_url, log=log.info)
+            r = await BRAINTREE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                                      proxy=proxy_url, log=log.info)
         finally:
             prog_task.cancel()
             try:
@@ -621,11 +614,11 @@ async def run_single_stripe(update, u, card, proxy_url):
         BUSY.discard(u["tg_id"])
 
 
-async def run_bulk_stripe(update, u, raw, proxy_url):
+async def run_bulk_braintree(update, u, raw, proxy_url):
     lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
     cards, seen, bad = [], set(), 0
     for l in lines:
-        p = SE.parse_card(l)
+        p = BE.parse_card(l)
         if not p:
             bad += 1
             continue
@@ -653,7 +646,7 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
     total = len(cards)
 
     msg = await update.message.reply_text(
-        f"🎯 <b>Stripe Auth — {total} بطاقة</b>\n"
+        f"💳 <b>Braintree $1 — {total} بطاقة</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"⏱ بانتظار أول نتيجة...{note}",
         parse_mode=ParseMode.HTML)
@@ -663,17 +656,17 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
     async def one(c):
         try:
             return await asyncio.wait_for(
-                STRIPE.check(c["cc"], c["mm"], c["yy"], c["cvv"],
-                             proxy=proxy_url, log=log.info), 150)
+                BRAINTREE.check(c["cc"], c["mm"], c["yy"], c["cvv"],
+                                proxy=proxy_url, log=log.info), 150)
         except asyncio.TimeoutError:
             return {"status": "ERROR", "message": "مهلة", "card": mask(c["cc"]),
                     "elapsed": 150, "proxy": proxy_url or "direct",
-                    "site": "cucciobeauty.co.uk"}
+                    "site": "vitabase.com"}
         except Exception as e:
             return {"status": "ERROR", "message": f"{type(e).__name__}",
                     "card": mask(c["cc"]), "elapsed": 0,
                     "proxy": proxy_url or "direct",
-                    "site": "cucciobeauty.co.uk"}
+                    "site": "vitabase.com"}
 
     tasks = [asyncio.create_task(one(c)) for c in cards]
     try:
@@ -683,7 +676,7 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
             done += 1
             DB.add_usage(tg, 1)
 
-            if r["status"] in ("CHARGED", "LIVE", "3DS"):
+            if r["status"] in ("CHARGED", "APPROVED", "LIVE", "3DS"):
                 await push_hit(bot, tg, r)
 
             now = time.time()
@@ -698,12 +691,12 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
                 eta = int((total - done) / speed) if speed > 0 else 0
 
                 board = (
-                    f"🎯 <b>Stripe Auth</b> — {done}/{total}\n"
+                    f"💳 <b>Braintree $1</b> — {done}/{total}\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"{progress_bar(done, total)} {pct}%\n"
                     f"━━━━━━━━━━━━━━━━━━━━\n"
-                    f"✅ CHARGED  · {c.get('CHARGED', 0)}\n"
-                    f"⚡ LIVE      · {c.get('LIVE', 0)}\n"
+                    f"✅ CHARGED   · {c.get('CHARGED', 0)}\n"
+                    f"⚡ APPROVED  · {c.get('APPROVED', 0) + c.get('LIVE', 0)}\n"
                     f"🔐 3DS       · {c.get('3DS', 0)}\n"
                     f"❌ DECLINED  · {c.get('DECLINED', 0)}\n"
                     f"🛠 ERROR     · {c.get('ERROR', 0)}\n"
@@ -723,7 +716,7 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
     finally:
         BUSY.discard(tg)
 
-    hits = [r for r in res if r["status"] in ("CHARGED", "LIVE", "3DS")]
+    hits = [r for r in res if r["status"] in ("CHARGED", "APPROVED", "LIVE", "3DS")]
     c = {}
     err_reasons = {}
     for x in res:
@@ -731,7 +724,7 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
         if x["status"] == "ERROR":
             reason = (x.get("message") or "?")[:40]
             err_reasons[reason] = err_reasons.get(reason, 0) + 1
-    summary = f"<b>🎯 Stripe Auth — خلاصة</b> — {total}\n" + " · ".join(
+    summary = f"<b>💳 Braintree — خلاصة</b> — {total}\n" + " · ".join(
         f"{ICONS.get(k, '❔')} {k}: <b>{v}</b>" for k, v in sorted(c.items()))
     if bad:
         summary += f"\nسطور خربانة: {bad}"
@@ -745,13 +738,13 @@ async def run_bulk_stripe(update, u, raw, proxy_url):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if hits:
         body = "\n".join(
-            f"{r['card']}|{r['status']}|{r.get('message') or '-'}"
+            f"{r['card']}|{r['status']}|{r.get('message') or '-'}|{r.get('order') or '-'}"
             for r in hits
         )
         await update.message.reply_document(
             document=io.BytesIO(body.encode()),
-            filename=f"stripe_hits_{stamp}.txt",
-            caption=f"✅ {len(hits)} صابة Stripe — {CREDIT}")
+            filename=f"braintree_hits_{stamp}.txt",
+            caption=f"✅ {len(hits)} صابة Braintree — {CREDIT}")
 
 
 # ---------------- commands ----------------
@@ -794,8 +787,8 @@ async def st_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if len(a) >= 1:
         card = a[0]
         proxy = a[1] if len(a) > 1 else None
-        return await run_single_stripe(update, u, card, proxy)
-    STATE[u["tg_id"]] = {"step": "stripe_card"}
+        return await run_single_braintree(update, u, card, proxy)
+    STATE[u["tg_id"]] = {"step": "braintree_card"}
     await update.message.reply_text(
         "💳 أرسل البطاقة (اختياري: بروكسي بعد مسافة)\n"
         "مثال: <code>5143...|04|30|340</code>",
@@ -804,7 +797,7 @@ async def st_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def mst_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
-    st = {"step": "stripe_file"}
+    st = {"step": "braintree_file"}
     if ctx.args:
         st["proxy"] = ctx.args[0]
         STATE[u["tg_id"]] = st
@@ -872,13 +865,13 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if d in ("s_charge", "s_auth", "m_charge", "m_auth"):
         STATE[tg] = {"step": "site", "mode": d.split("_")[1], "bulk": d[0] == "m"}
         return await q.edit_message_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
-    if d == "s_stripe":
-        STATE[tg] = {"step": "stripe_card"}
+    if d == "s_braintree":
+        STATE[tg] = {"step": "braintree_card"}
         return await q.edit_message_text(
             "💳 أرسل البطاقة (اختياري: بروكسي بعد مسافة):",
             reply_markup=kb_cancel())
-    if d == "m_stripe":
-        STATE[tg] = {"step": "stripe_file"}
+    if d == "m_braintree":
+        STATE[tg] = {"step": "braintree_file"}
         return await q.edit_message_text(
             "📄 أرسل ملف .txt:",
             reply_markup=kb_cancel())
@@ -899,12 +892,12 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
                                                reply_markup=kb_main(tg))
 
-    if st and st["step"] == "stripe_card":
+    if st and st["step"] == "braintree_card":
         STATE.pop(tg, None)
         parts = t.split(None, 1)
         card = parts[0]
         proxy = parts[1] if len(parts) > 1 else None
-        return await run_single_stripe(update, u, card, proxy)
+        return await run_single_braintree(update, u, card, proxy)
 
     if not st:
         if "." in t and " " not in t:
@@ -939,7 +932,7 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     st = STATE.get(tg)
     if tg in BUSY:
         return await update.message.reply_text("⏳ مشغول.")
-    if not st or st["step"] not in ("file", "stripe_file"):
+    if not st or st["step"] not in ("file", "braintree_file"):
         return await update.message.reply_text("ابدأ من /mchk أو /mst.")
     if not (doc.file_name or "").lower().endswith((".txt", ".csv")):
         return await update.message.reply_text("❌ ملف .txt فقط")
@@ -950,8 +943,8 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     proxy = st.get("proxy")
     STATE.pop(tg, None)
 
-    if st["step"] == "stripe_file":
-        return await run_bulk_stripe(update, u, raw, proxy)
+    if st["step"] == "braintree_file":
+        return await run_bulk_braintree(update, u, raw, proxy)
 
     await run_bulk(update, u, st["site"], raw, st["mode"])
 
