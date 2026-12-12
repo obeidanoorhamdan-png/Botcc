@@ -93,7 +93,6 @@ def normalize_card(raw):
 
 # ---------------- UI ----------------
 def kb_main(uid=None):
-    """الأزرار الرئيسية — عامة فقط. الأدمن له زر لوحة منفصل."""
     buttons = [
         [InlineKeyboardButton("👤 حسابي", callback_data="me"),
          InlineKeyboardButton("💎 الأسعار", callback_data="prices")],
@@ -168,7 +167,7 @@ async def me_cmd(update: Update, _):
         txt += "\n\n🛒 <b>آخر المشتريات:</b>\n"
         for p in purchases:
             date = time.strftime("%Y-%m-%d", time.localtime(p["created_at"]))
-            txt += f"  • {p['item_type']} — ${p['amount']:.2f} ({date})\n"
+            txt += f"  • {p['item_type']}:{p['item_id']} — ${p['amount']:.2f} ({date})\n"
 
     await update.message.reply_text(txt, parse_mode=ParseMode.HTML,
                                     reply_markup=kb_main(u["tg_id"]))
@@ -231,7 +230,6 @@ async def cancel(update: Update, _):
 
 # ---------------- proxy ----------------
 async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """البروكسي للأدمن فقط."""
     u = DB.sync_user(update.effective_user)
     if not is_admin(u["tg_id"]):
         return await update.message.reply_text(
@@ -1092,7 +1090,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             txt += "\n\n🛒 <b>آخر المشتريات:</b>\n"
             for p in purchases:
                 date = time.strftime("%Y-%m-%d", time.localtime(p["created_at"]))
-                txt += f"  • {p['item_type']} — ${p['amount']:.2f} ({date})\n"
+                txt += f"  • {p['item_type']}:{p['item_id']} — ${p['amount']:.2f} ({date})\n"
         return await q.edit_message_text(txt, parse_mode=ParseMode.HTML,
                                          reply_markup=kb_back())
     if d == "prices":
@@ -1326,16 +1324,34 @@ async def _store_finder_task(application):
             except Exception as e:
                 log.warning("store_finder: فشل إرسال للأدمن %s: %s", admin_id, e)
 
-    finder = SF.StoreFinder(send_callback=send_to_admins)
-    log.info("store_finder: بدء الخدمة")
     try:
+        finder = SF.StoreFinder(send_callback=send_to_admins)
+        log.info("store_finder: بدء الخدمة")
         await finder.run()
     except asyncio.CancelledError:
-        finder.stop()
         log.info("store_finder: تم الإيقاف")
         raise
     except Exception as e:
         log.exception("store_finder: خطأ: %s", e)
+
+
+async def start_finder_from_panel(application):
+    """تُستدعى من لوحة الأدمن — تستخدم asyncio.create_task."""
+    global STORE_FINDER_TASK
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        return False
+    STORE_FINDER_TASK = asyncio.create_task(_store_finder_task(application))
+    return True
+
+
+def stop_finder_from_panel():
+    """تُستدعى من لوحة الأدمن."""
+    global STORE_FINDER_TASK
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        STORE_FINDER_TASK.cancel()
+        STORE_FINDER_TASK = None
+        return True
+    return False
 
 
 async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1344,7 +1360,7 @@ async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
         return await update.message.reply_text("⚠️ store_finder يعمل بالفعل.")
-    STORE_FINDER_TASK = ctx.application.create_task(_store_finder_task(ctx.application))
+    STORE_FINDER_TASK = asyncio.create_task(_store_finder_task(ctx.application))
     await update.message.reply_text(
         "✅ بدأ باحث المتاجر.\nسترسل المتاجر الصالحة لك هنا تلقائياً.\n"
         "للإيقاف: /stores_stop")
