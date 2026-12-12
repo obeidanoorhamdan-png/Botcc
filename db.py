@@ -15,6 +15,25 @@ DURATIONS = {"1d": 1, "3d": 3, "7d": 7, "14d": 14, "30d": 30,
 FREE_DAILY = int(os.getenv("FREE_DAILY", "1000"))
 PRO_DAILY = int(os.getenv("PRO_DAILY", "200000"))
 
+# ─── باقات البروكسي ───
+PROXY_PACKS = {
+    "pack_50":  {"name": "50 بروكسي",  "count": 50,  "price": 5.0,  "days": 30},
+    "pack_100": {"name": "100 بروكسي", "count": 100, "price": 9.0,  "days": 30},
+    "pack_250": {"name": "250 بروكسي", "count": 250, "price": 18.0, "days": 30},
+    "pack_500": {"name": "500 بروكسي", "count": 500, "price": 30.0, "days": 30},
+}
+
+# ─── باقات الاشتراك ───
+SUBSCRIPTION_PLANS = {
+    "1d":   {"name": "يومي",    "price": 2.0,   "days": 1},
+    "3d":   {"name": "3 أيام",  "price": 5.0,   "days": 3},
+    "7d":   {"name": "أسبوع",   "price": 10.0,  "days": 7},
+    "14d":  {"name": "14 يوم",  "price": 18.0,  "days": 14},
+    "30d":  {"name": "شهر",     "price": 30.0,  "days": 30},
+    "90d":  {"name": "3 أشهر",  "price": 75.0,  "days": 90},
+    "365d": {"name": "سنة",     "price": 250.0, "days": 365},
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   tg_id INTEGER PRIMARY KEY,
@@ -40,6 +59,16 @@ CREATE TABLE IF NOT EXISTS proxies(
   UNIQUE(tg_id, url)
 );
 CREATE INDEX IF NOT EXISTS ix_proxies_user ON proxies(tg_id, disabled);
+CREATE TABLE IF NOT EXISTS purchases(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tg_id INTEGER NOT NULL,
+  item_type TEXT NOT NULL,
+  item_id TEXT,
+  amount REAL DEFAULT 0,
+  status TEXT DEFAULT 'pending',
+  created_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_purchases_user ON purchases(tg_id);
 """
 
 
@@ -317,3 +346,30 @@ def report_proxy(pid, ok):
 
 def all_proxies():
     return q("SELECT * FROM proxies WHERE disabled=0")
+
+
+# ---------------- purchases ----------------
+def add_purchase(tg_id, item_type, item_id, amount):
+    """يضيف عملية شراء جديدة.
+    item_type: 'subscription' أو 'proxy_pack'
+    item_id: '30d' أو 'pack_100' إلخ
+    """
+    q("""INSERT INTO purchases(tg_id, item_type, item_id, amount, status, created_at)
+         VALUES(?,?,?,?,?,?)""",
+      (tg_id, item_type, item_id, float(amount or 0), "pending", time.time()))
+
+
+def list_purchases(tg_id, limit=20):
+    """يرجع آخر عمليات الشراء للمستخدم."""
+    return q("SELECT * FROM purchases WHERE tg_id=? ORDER BY created_at DESC LIMIT ?",
+             (tg_id, limit))
+
+
+def all_purchases(limit=100):
+    """يرجع كل عمليات الشراء (للأدمن)."""
+    return q("SELECT * FROM purchases ORDER BY created_at DESC LIMIT ?", (limit,))
+
+
+def mark_purchase_paid(purchase_id):
+    """يعلّم العملية كمدفوعة (للأدمن)."""
+    q("UPDATE purchases SET status='paid' WHERE id=?", (purchase_id,))
