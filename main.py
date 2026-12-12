@@ -1,6 +1,4 @@
-"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية.
-store_finder يعمل يدوياً بأمر /stores_start لتوفير الموارد.
-"""
+"""بوت فحص بطاقات شوبيفاي — نسخة احترافية نهائية + لوحة أدمن أزرار."""
 import asyncio
 import html
 import io
@@ -16,6 +14,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 from werkzeug.serving import make_server
 
+import admin_panel as ADM
 import db as DB
 import px as PX
 import scraper as SCRAPER
@@ -40,7 +39,6 @@ SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
 
-# متغير عام لمهمة store_finder
 STORE_FINDER_TASK = None
 
 app = Flask(__name__)
@@ -68,7 +66,6 @@ def is_admin(uid):
 
 # ---------------- تطبيع البطاقة ----------------
 def normalize_card(raw):
-    """يطبّع البطاقة إلى صيغة موحدة: num|mm|yy|cvv (سنة من رقمين)."""
     if not raw:
         return raw
     s = (str(raw).strip()
@@ -572,9 +569,15 @@ async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------------- router ----------------
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    d = q.data
+
+    # لوحة الأدمن
+    if d.startswith("adm_"):
+        return await ADM.handle_admin_callback(update, ctx)
+
     await q.answer()
     u = DB.sync_user(q.from_user)
-    d, tg = q.data, q.from_user.id
+    tg = q.from_user.id
 
     if d == "home":
         STATE.pop(tg, None)
@@ -681,25 +684,14 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await run_bulk(update, u, st["site"], raw, st["mode"])
 
 
-# ---------------- admin ----------------
+# ---------------- admin commands ----------------
 async def admin(update: Update, _):
+    """يفتح لوحة الأزرار."""
     if not is_admin(update.effective_user.id):
         return
-    s = DB.stats()
-    sc = SCRAPER.last_stats()
-    sc_line = (f"🔄 خام: {sc.get('raw', 0)} · صالح: {sc.get('valid', 0)} · "
-               f"محفوظ: {sc.get('stored', 0)}" if sc else "🔄 لم تكتمل دورة بعد")
-    sf_status = "🟢 يعمل" if (STORE_FINDER_TASK and not STORE_FINDER_TASK.done()) else "🔴 متوقف"
     await update.message.reply_text(
-        f"<b>🛠 لوحة الأدمن</b>\n\n👥 {s['users']} · 💎 {s['pro']}\n"
-        f"🔑 {s['keys']} · 🌐 {s['proxies']}\n📊 اليوم: {s['today']}\n\n"
-        f"{sc_line}\n"
-        f"🏪 store_finder: {sf_status}\n\n"
-        "<code>/genkey 30d 5</code>\n<code>/genkey LTD 1 5</code>\n"
-        "<code>/keys</code> · <code>/revoke CODE</code> · <code>/resetdev CODE</code>\n"
-        "<code>/stores_start</code> · <code>/stores_stop</code> · <code>/stores_status</code>\n"
-        "<code>/broadcast نص</code>",
-        parse_mode=ParseMode.HTML)
+        ADM.txt_admin_main(), parse_mode=ParseMode.HTML,
+        reply_markup=ADM.kb_admin_main())
 
 
 async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -767,13 +759,53 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"📢 {ok} وصل.")
 
 
-# ---------------- store_finder (يدوي) ----------------
-async def _store_finder_task(app):
+async def broadcast_pro(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """بث للمدفوعين فقط."""
+    if not is_admin(update.effective_user.id):
+        return
+    txt = update.message.text.partition(" ")[2]
+    if not txt:
+        return await update.message.reply_text("أرسل النص.")
+    ok = 0
+    for r in DB.all_users():
+        try:
+            u = DB.get_user(r["tg_id"])
+            if u and DB.effective(u)["plan"] == "pro":
+                await ctx.bot.send_message(r["tg_id"], txt)
+                ok += 1
+                await asyncio.sleep(0.05)
+        except Exception:
+            pass
+    await update.message.reply_text(f"💎 {ok} وصل.")
+
+
+async def broadcast_free(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """بث للمجانيين فقط."""
+    if not is_admin(update.effective_user.id):
+        return
+    txt = update.message.text.partition(" ")[2]
+    if not txt:
+        return await update.message.reply_text("أرسل النص.")
+    ok = 0
+    for r in DB.all_users():
+        try:
+            u = DB.get_user(r["tg_id"])
+            if u and DB.effective(u)["plan"] == "free":
+                await ctx.bot.send_message(r["tg_id"], txt)
+                ok += 1
+                await asyncio.sleep(0.05)
+        except Exception:
+            pass
+    await update.message.reply_text(f"🎁 {ok} وصل.")
+
+
+# ---------------- store_finder ----------------
+async def _store_finder_task(application):
     """يشغّل باحث المتاجر في الخلفية ويرسل للأدمن."""
     async def send_to_admins(text):
         for admin_id in ADMINS:
             try:
-                await app.bot.send_message(
+                await application.bot.send_message(
                     admin_id, text, parse_mode=ParseMode.HTML,
                     disable_web_page_preview=True)
             except Exception as e:
@@ -785,14 +817,29 @@ async def _store_finder_task(app):
         await finder.run()
     except asyncio.CancelledError:
         finder.stop()
-        log.info("store_finder: تم الإيقاف بواسطة الأدمن")
+        log.info("store_finder: تم الإيقاف")
         raise
     except Exception as e:
         log.exception("store_finder: خطأ: %s", e)
 
 
+async def start_finder_from_panel(application):
+    """تُستدعى من لوحة الأدمن."""
+    global STORE_FINDER_TASK
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        return
+    STORE_FINDER_TASK = application.create_task(_store_finder_task(application))
+
+
+def stop_finder_from_panel():
+    """تُستدعى من لوحة الأدمن."""
+    global STORE_FINDER_TASK
+    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
+        STORE_FINDER_TASK.cancel()
+        STORE_FINDER_TASK = None
+
+
 async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """يبدأ باحث المتاجر يدوياً."""
     global STORE_FINDER_TASK
     if not is_admin(update.effective_user.id):
         return
@@ -800,13 +847,11 @@ async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("⚠️ store_finder يعمل بالفعل.")
     STORE_FINDER_TASK = ctx.application.create_task(_store_finder_task(ctx.application))
     await update.message.reply_text(
-        "✅ بدأ باحث المتاجر.\n"
-        "سترسل المتاجر الصالحة لك هنا تلقائياً.\n"
+        "✅ بدأ باحث المتاجر.\nسترسل المتاجر الصالحة لك هنا تلقائياً.\n"
         "للإيقاف: /stores_stop")
 
 
 async def stores_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """يوقف باحث المتاجر."""
     global STORE_FINDER_TASK
     if not is_admin(update.effective_user.id):
         return
@@ -818,7 +863,6 @@ async def stores_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def stores_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """يعرض حالة store_finder."""
     if not is_admin(update.effective_user.id):
         return
     if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
@@ -832,11 +876,10 @@ async def on_err(update, ctx):
 
 
 # ---------------- startup ----------------
-async def _post_init(app):
-    # scraper فقط تلقائي — store_finder يدوي
-    app.create_task(SCRAPER.loop())
+async def _post_init(application):
+    application.create_task(SCRAPER.loop())
     log.info("scraper: بدأت الخدمة الخلفية")
-    log.info("store_finder: جاهز (استخدم /stores_start لتشغيله)")
+    log.info("store_finder: جاهز (استخدم /panel أو /stores_start)")
 
 
 def main():
@@ -846,13 +889,17 @@ def main():
          .token(TOKEN)
          .post_init(_post_init)
          .build())
-    for name, fn in [("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
-                     ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
-                     ("channel", channel), ("ping", ping), ("cancel", cancel),
-                     ("admin", admin), ("genkey", genkey), ("keys", keys_cmd),
-                     ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast),
-                     ("stores_start", stores_start), ("stores_stop", stores_stop),
-                     ("stores_status", stores_status)]:
+    for name, fn in [
+        ("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
+        ("redeem", redeem_cmd), ("me", me), ("proxy", proxy_cmd),
+        ("channel", channel), ("ping", ping), ("cancel", cancel),
+        ("admin", admin), ("panel", admin),
+        ("genkey", genkey), ("keys", keys_cmd),
+        ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast),
+        ("broadcast_pro", broadcast_pro), ("broadcast_free", broadcast_free),
+        ("stores_start", stores_start), ("stores_stop", stores_stop),
+        ("stores_status", stores_status),
+    ]:
         a.add_handler(CommandHandler(name, fn))
     a.add_handler(CallbackQueryHandler(on_button))
     a.add_handler(MessageHandler(filters.Document.ALL, on_doc))
