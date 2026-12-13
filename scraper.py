@@ -1,7 +1,11 @@
-"""SMART BATCH PROXY SCRAPER — خدمة خلفية للبوت.
+"""SMART BATCH PROXY SCRAPER — خدمة خلفية احترافية للبوت.
 المطور: Eng Obeida Hamdan © 2024
-يحفظ تلقائياً في db.py بدون تدخل المستخدم.
-+ فحص جودة ضد بوابات الفحص (vitabase.com, switchupcb.com)
+- مصادر متعددة (20+)
+- فحص أولي متعدد النقاط
+- فحص تأكيدي
+- فحص جودة ضد بوابات الفحص
+- حفظ ذكي (بدون تكرار)
+- تعطيل تلقائي للميت
 """
 import asyncio
 import concurrent.futures
@@ -12,7 +16,8 @@ import random
 import re
 import threading
 import time
-from typing import Dict, List
+from collections import defaultdict
+from typing import Dict, List, Optional
 
 import requests
 from bs4 import BeautifulSoup
@@ -24,19 +29,38 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 log = logging.getLogger("scraper")
 
-# ─────────────────────────── الإعدادات ───────────────────────────
+# ═══════════════════════════════════════════════════════════════
+# المصادر (20+)
+# ═══════════════════════════════════════════════════════════════
 SOURCES = [
+    # HTML
     "https://www.sslproxies.org/",
     "https://free-proxy-list.net/",
     "https://www.us-proxy.org/",
     "https://www.socks-proxy.net/",
     "https://free-proxy-list.net/anonymous-proxy.html",
     "https://www.proxy-list.download/HTTP",
+    # Raw GitHub
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+    "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
     "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/proxy.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
+    "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt",
+    "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt",
+    "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt",
+    # API
     "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
+    "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=10000&country=all",
+    "https://proxyspace.pro/http.txt",
+    "https://proxyspace.pro/https.txt",
+    "https://proxyspace.pro/socks5.txt",
 ]
 
+# ═══════════════════════════════════════════════════════════════
+# نقاط الفحص
+# ═══════════════════════════════════════════════════════════════
 TEST_ENDPOINTS = [
     {"url": "http://checkip.amazonaws.com/", "type": "text", "name": "aws"},
     {"url": "https://api.ipify.org/", "type": "text", "name": "ipify"},
@@ -46,6 +70,7 @@ TEST_ENDPOINTS = [
     {"url": "http://httpbin.org/ip", "type": "json", "name": "httpbin", "key": "origin"},
     {"url": "https://ipinfo.io/ip", "type": "text", "name": "ipinfo"},
     {"url": "https://ifconfig.me/ip", "type": "text", "name": "ifconfig"},
+    {"url": "https://ipecho.net/plain", "type": "text", "name": "ipecho"},
 ]
 
 CONFIRM_ENDPOINTS = [
@@ -54,28 +79,33 @@ CONFIRM_ENDPOINTS = [
     {"url": "https://jsonip.com/", "type": "json", "name": "jsonip", "key": "ip"},
 ]
 
-# ✅ فحص جودة ضد بوابات الفحص
+# فحص جودة — يدعم HTTPS للبوابات
 QUALITY_TARGETS = [
     "https://vitabase.com/product/digestive-enzyme",
     "https://switchupcb.com/shop/i-buy/",
     "https://cucciobeauty.co.uk/my-account/",
 ]
 
-# توقيت الخدمة
+# ═══════════════════════════════════════════════════════════════
+# الإعدادات
+# ═══════════════════════════════════════════════════════════════
 SCRAPE_INTERVAL = int(os.getenv("SCRAPE_INTERVAL", "1800"))
 BATCH_SIZE = int(os.getenv("SCRAPE_BATCH_SIZE", "50"))
-MAX_WORKERS = int(os.getenv("SCRAPE_WORKERS", "20"))
+MAX_WORKERS = int(os.getenv("SCRAPE_WORKERS", "25"))
 CONFIRM_TIMEOUT = int(os.getenv("SCRAPE_CONFIRM_TIMEOUT", "6"))
 MIN_VALID = int(os.getenv("SCRAPE_MIN_VALID", "3"))
 TARGET_USER = os.getenv("SCRAPE_TARGET_USER", "0")
 MAX_STORE = int(os.getenv("SCRAPE_MAX_STORE", "200"))
 QUALITY_CHECK = os.getenv("SCRAPE_QUALITY_CHECK", "1") == "1"
+QUALITY_TIMEOUT = int(os.getenv("SCRAPE_QUALITY_TIMEOUT", "8"))
+PER_SOURCE_LIMIT = int(os.getenv("SCRAPE_PER_SOURCE", "300"))
 
 UA_LIST = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/118.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
 ]
 
 _IP_RE = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$")
@@ -84,8 +114,13 @@ _RUNNING = False
 _LAST_RUN = 0.0
 _LAST_STATS: Dict = {}
 
+# إحصائيات المصادر
+_SOURCE_STATS: Dict[str, Dict] = defaultdict(lambda: {"tried": 0, "got": 0, "good": 0})
 
-# ─────────────────────────── أدوات ───────────────────────────
+
+# ═══════════════════════════════════════════════════════════════
+# أدوات
+# ═══════════════════════════════════════════════════════════════
 def _ua() -> str:
     return random.choice(UA_LIST)
 
@@ -96,7 +131,7 @@ def _valid_ip(ip: str) -> bool:
     return all(0 <= int(p) <= 255 for p in ip.split("."))
 
 
-def _extract_ip(resp, ep: Dict) -> str | None:
+def _extract_ip(resp, ep: Dict) -> Optional[str]:
     try:
         if ep["type"] == "text":
             return resp.text.strip()
@@ -115,7 +150,9 @@ def _extract_ip(resp, ep: Dict) -> str | None:
         return None
 
 
-# ─────────────────────────── الجمع ───────────────────────────
+# ═══════════════════════════════════════════════════════════════
+# الجمع
+# ═══════════════════════════════════════════════════════════════
 def _extract_from_html(html: str, source: str) -> List[Dict]:
     soup = BeautifulSoup(html, "html.parser")
     out = []
@@ -128,55 +165,89 @@ def _extract_from_html(html: str, source: str) -> List[Dict]:
                     ptype = "https" if "ssl" in source else "http"
                     out.append({
                         "ip": ip, "port": port, "type": ptype,
-                        "source": source,
+                        "source": source.split("/")[2] if "//" in source else source,
                         "country": cols[2].text.strip() if len(cols) > 2 else "Unknown",
                         "anonymity": cols[4].text.strip() if len(cols) > 4 else "Unknown",
                     })
     return out
 
 
-def _extract_from_text(text: str) -> List[Dict]:
+def _extract_from_text(text: str, source: str = "raw") -> List[Dict]:
     out = []
+    src_name = source.split("/")[2] if "//" in source else source
     for line in text.splitlines():
         line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        # صيغ متعددة
+        if "://" in line:
+            line = line.split("://", 1)[1]
+        if "@" in line:
+            line = line.split("@", 1)[1]
         if ":" in line and "." in line:
             parts = line.split(":")
-            if len(parts) == 2:
+            if len(parts) >= 2:
                 ip, port = parts[0].strip(), parts[1].strip()
                 if _valid_ip(ip) and port.isdigit():
-                    out.append({"ip": ip, "port": port, "type": "http",
-                                "source": "raw", "country": "Unknown",
+                    ptype = "socks5" if "socks5" in source.lower() else "http"
+                    out.append({"ip": ip, "port": port, "type": ptype,
+                                "source": src_name, "country": "Unknown",
                                 "anonymity": "Unknown"})
     return out
 
 
+def _fetch_source(src: str) -> List[Dict]:
+    """يجلب من مصدر واحد مع معالجة أخطاء."""
+    try:
+        r = requests.get(src, headers={"User-Agent": _ua()},
+                         timeout=15, verify=False)
+        if r.status_code != 200:
+            _SOURCE_STATS[src]["tried"] += 1
+            return []
+
+        if "raw.githubusercontent.com" in src or src.endswith(".txt"):
+            proxies = _extract_from_text(r.text, src)
+        else:
+            proxies = _extract_from_html(r.text, src)
+
+        _SOURCE_STATS[src]["tried"] += 1
+        _SOURCE_STATS[src]["got"] += len(proxies)
+        random.shuffle(proxies)
+        return proxies[:PER_SOURCE_LIMIT]
+    except Exception as e:
+        log.debug("scraper: %s → %s", src[:50], type(e).__name__)
+        _SOURCE_STATS[src]["tried"] += 1
+        return []
+
+
 def scrape_all() -> List[Dict]:
+    """يجلب من كل المصادر بالتوازي."""
     all_p = []
-    for src in SOURCES:
-        try:
-            r = requests.get(src, headers={"User-Agent": _ua()},
-                             timeout=15, verify=False)
-            if "raw.githubusercontent.com" in src:
-                proxies = _extract_from_text(r.text)
-            else:
-                proxies = _extract_from_html(r.text, src)
-            all_p.extend(proxies)
-            log.info("scraper: %s → %d", src.split("/")[-1][:40], len(proxies))
-            time.sleep(random.uniform(0.5, 1.2))
-        except Exception as e:
-            log.warning("scraper: %s → %s", src[:50], type(e).__name__)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+        futures = {ex.submit(_fetch_source, src): src for src in SOURCES}
+        for f in concurrent.futures.as_completed(futures):
+            try:
+                batch = f.result()
+                all_p.extend(batch)
+            except Exception:
+                pass
+
+    # إزالة التكرار
     seen, uniq = set(), []
     for p in all_p:
         k = f"{p['ip']}:{p['port']}"
         if k not in seen:
             seen.add(k)
             uniq.append(p)
-    log.info("scraper: إجمالي فريد %d", len(uniq))
+
+    log.info("scraper: خام=%d فريد=%d", len(all_p), len(uniq))
     return uniq
 
 
-# ─────────────────────────── الفحص ───────────────────────────
-def _test_one(proxy: Dict, endpoints: List[Dict]) -> Dict | None:
+# ═══════════════════════════════════════════════════════════════
+# الفحص
+# ═══════════════════════════════════════════════════════════════
+def _test_one(proxy: Dict, endpoints: List[Dict]) -> Optional[Dict]:
     cfg = {"http": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}",
            "https": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}"}
     headers = {"User-Agent": _ua(), "Connection": "close"}
@@ -200,7 +271,7 @@ def _test_one(proxy: Dict, endpoints: List[Dict]) -> Dict | None:
             "avg_ms": round(sum(times) / len(times)) if times else 9999}
 
 
-def _confirm_one(proxy: Dict) -> Dict | None:
+def _confirm_one(proxy: Dict) -> Dict:
     cfg = {"http": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}",
            "https": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}"}
     headers = {"User-Agent": _ua(), "Connection": "close"}
@@ -221,7 +292,7 @@ def _confirm_one(proxy: Dict) -> Dict | None:
 
 
 def _quality_check(proxy: Dict) -> bool:
-    """✅ فحص جودة: هل البروكسي يدعم HTTPS لبوابات الفحص؟"""
+    """فحص جودة: هل البروكسي يدعم HTTPS لبوابات الفحص؟"""
     if not QUALITY_CHECK:
         return True
     cfg = {"http": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}",
@@ -230,7 +301,7 @@ def _quality_check(proxy: Dict) -> bool:
                "Accept": "text/html,*/*"}
     for target in QUALITY_TARGETS:
         try:
-            r = requests.get(target, proxies=cfg, timeout=10,
+            r = requests.get(target, proxies=cfg, timeout=QUALITY_TIMEOUT,
                              headers=headers, verify=False, allow_redirects=True)
             if r.status_code < 500:
                 return True
@@ -239,8 +310,10 @@ def _quality_check(proxy: Dict) -> bool:
     return False
 
 
-# ─────────────────────────── حفظ ───────────────────────────
-def _store(proxy: Dict, latency: int):
+# ═══════════════════════════════════════════════════════════════
+# الحفظ
+# ═══════════════════════════════════════════════════════════════
+def _store(proxy: Dict, latency: int) -> int:
     url = f"{proxy['type']}://{proxy['ip']}:{proxy['port']}"
     raw = f"{proxy['ip']}:{proxy['port']}"
 
@@ -262,7 +335,9 @@ def _store(proxy: Dict, latency: int):
     return stored
 
 
-# ─────────────────────────── دورة كاملة ───────────────────────────
+# ═══════════════════════════════════════════════════════════════
+# دورة كاملة
+# ═══════════════════════════════════════════════════════════════
 def run_cycle() -> Dict:
     global _RUNNING, _LAST_RUN, _LAST_STATS
     with _LOCK:
@@ -298,7 +373,7 @@ def run_cycle() -> Dict:
                         continue
                     valid_count += 1
 
-                    # ✅ فحص جودة إضافي
+                    # فحص جودة
                     if QUALITY_CHECK and not _quality_check(res["proxy"]):
                         continue
                     quality_passed += 1
@@ -317,6 +392,7 @@ def run_cycle() -> Dict:
             "stored": stored_total,
             "elapsed": round(time.time() - t_start, 1),
         }
+        log.info("scraper: خلاصة %s", _LAST_STATS)
         return _LAST_STATS
     except Exception as e:
         log.exception("scraper cycle error: %s", e)
@@ -325,7 +401,9 @@ def run_cycle() -> Dict:
         _RUNNING = False
 
 
-# ─────────────────────────── loop للبوت ───────────────────────────
+# ═══════════════════════════════════════════════════════════════
+# loop
+# ═══════════════════════════════════════════════════════════════
 async def loop():
     await asyncio.sleep(60)
     while True:
@@ -343,3 +421,8 @@ def last_stats() -> Dict:
 
 def last_run() -> float:
     return _LAST_RUN
+
+
+def source_stats() -> Dict:
+    """إحصائيات المصادر (للأدمن)."""
+    return dict(_SOURCE_STATS)
