@@ -1,4 +1,4 @@
-"""تحليل وفحص وإدارة البروكسيات — نسخة نظيفة متوافقة مع main.py."""
+"""تحليل وفحص وإدارة البروكسيات."""
 import asyncio
 import os
 import re
@@ -7,15 +7,19 @@ from typing import Optional
 
 import httpx
 
-# ─────────────────────────── الإعدادات ───────────────────────────
 CHECK_URL = os.getenv("PROXY_CHECK_URL", "https://api.ipify.org?format=json")
 MAX_LATENCY = int(os.getenv("PROXY_MAX_LATENCY", "5000"))
 CONC = int(os.getenv("PROXY_VALIDATE_CONC", "25"))
 TIMEOUT = float(os.getenv("PROXY_TIMEOUT", "10.0"))
-USER_AGENT = os.getenv(
-    "PROXY_USER_AGENT",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-)
+USER_AGENT = os.getenv("PROXY_USER_AGENT",
+                       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+GATE_TARGETS = {
+    "vitabase": "https://vitabase.com/product/digestive-enzyme",
+    "isbha": "https://isbha.com/donations/support-isbha/",
+    "alternate": "https://alternateuniverseelvis.my-online.store/",
+    "afscv": "https://afscv.org/",
+}
 
 SUPPORTED_SCHEMES = ("http", "https", "socks5", "socks4")
 _IP_RE = re.compile(r"^[0-9a-fA-F.:]+$")
@@ -26,13 +30,11 @@ _RE = re.compile(
     re.I,
 )
 
-# ─────────────────────── كاش IP الحقيقي ───────────────────────
 _real_ip_cache: Optional[str] = None
 _real_ip_lock = asyncio.Lock()
 
 
 async def get_real_ip(force: bool = False) -> str:
-    """يجلب IP السيرفر الحقيقي (بدون بروكسي) مرة واحدة ويخزنه."""
     global _real_ip_cache
     if _real_ip_cache and not force:
         return _real_ip_cache
@@ -43,46 +45,34 @@ async def get_real_ip(force: bool = False) -> str:
             async with httpx.AsyncClient(timeout=TIMEOUT, verify=False) as c:
                 r = await c.get(CHECK_URL, headers={"user-agent": USER_AGENT})
                 if r.status_code == 200:
-                    try:
-                        _real_ip_cache = (r.json().get("ip") or "").strip()
-                    except Exception:
-                        _real_ip_cache = r.text.strip()[:45]
+                    _real_ip_cache = (r.json().get("ip") or "").strip()
         except Exception:
             _real_ip_cache = ""
         return _real_ip_cache or ""
 
 
-# ─────────────────────────── التحليل ───────────────────────────
 def parse(raw):
-    """يحلل نص البروكسي ويرجع dict أو None (متوافق مع main.py)."""
     raw = (raw or "").strip()
-    if not raw or raw.startswith("#"):
+    if not raw:
         return None
-
-    # دعم صيغة host:port:user:pass  →  user:pass@host:port
     if raw.count(":") == 3 and "@" not in raw:
         a = raw.split(":")
         raw = f"{a[2]}:{a[3]}@{a[0]}:{a[1]}"
-
     m = _RE.match(raw)
     if not m:
         return None
-
     try:
         port = int(m.group("port"))
     except (TypeError, ValueError):
         return None
     if not 0 < port < 65536:
         return None
-
     scheme = (m.group("scheme") or "http").lower()
     if scheme not in SUPPORTED_SCHEMES:
         scheme = "http"
-
     host = m.group("host")
-    if not host or len(host) > 253:
+    if not host:
         return None
-
     auth = f"{m.group('u')}:{m.group('p')}@" if m.group("u") else ""
     return {
         "raw": raw,
@@ -93,21 +83,15 @@ def parse(raw):
     }
 
 
-# ─────────────────────────── الفحص ───────────────────────────
 async def validate(p, timeout: Optional[float] = None):
-    """فحص كامل يرجع dict: {ok, latency, ip, error} (متوافق مع main.py)."""
     timeout = TIMEOUT if timeout is None else timeout
     url = p["url"] if isinstance(p, dict) else str(p)
     real_ip = await get_real_ip()
     t0 = time.perf_counter()
 
     try:
-        async with httpx.AsyncClient(
-            proxy=url,
-            timeout=timeout,
-            follow_redirects=True,
-            verify=False,
-        ) as c:
+        async with httpx.AsyncClient(proxy=url, timeout=timeout,
+                                     follow_redirects=True, verify=False) as c:
             r = await c.get(CHECK_URL, headers={"user-agent": USER_AGENT})
     except httpx.TimeoutException:
         return {"ok": False, "error": "مهلة"}
@@ -115,8 +99,6 @@ async def validate(p, timeout: Optional[float] = None):
         return {"ok": False, "error": "خطأ بروكسي"}
     except httpx.ConnectError:
         return {"ok": False, "error": "فشل الاتصال"}
-    except httpx.UnsupportedProtocol:
-        return {"ok": False, "error": "بروتوكول غير مدعوم (ثبّت httpx[socks])"}
     except Exception as e:
         return {"ok": False, "error": type(e).__name__}
 
@@ -134,32 +116,45 @@ async def validate(p, timeout: Optional[float] = None):
         return {"ok": False, "latency": latency, "error": "رد غير صالح"}
 
     if real_ip and ip == real_ip:
-        return {"ok": False, "latency": latency, "ip": ip,
-                "error": "بروكسي شفاف (نفس IP)"}
+        return {"ok": False, "latency": latency, "ip": ip, "error": "بروكسي شفاف"}
 
     if latency > MAX_LATENCY:
-        return {"ok": False, "latency": latency, "ip": ip,
-                "error": f"بطيء {latency}ms"}
+        return {"ok": False, "latency": latency, "ip": ip, "error": f"بطيء {latency}ms"}
 
     return {"ok": True, "latency": latency, "ip": ip}
 
 
-async def validate_many(items, conc: Optional[int] = None):
-    """فحص قائمة بروكسيات بالتوازي. يرجع [(proxy, result), ...]."""
+async def validate_many(items, conc: Optional[int] = None, gate: Optional[str] = None):
+    """فحص البروكسيات، مع فحص اختياري ضد بوابة."""
     conc = CONC if conc is None else conc
     sem = asyncio.Semaphore(max(1, conc))
 
     async def one(p):
         async with sem:
-            return p, await validate(p)
+            base = await validate(p)
+            if not base.get("ok"):
+                return p, base
+            if gate:
+                target = GATE_TARGETS.get(gate)
+                if target:
+                    try:
+                        url = p["url"] if isinstance(p, dict) else str(p)
+                        async with httpx.AsyncClient(proxy=url, timeout=TIMEOUT,
+                                                     follow_redirects=True,
+                                                     verify=False) as c:
+                            gr = await c.get(target, headers={"user-agent": USER_AGENT})
+                            if gr.status_code >= 500:
+                                base["ok"] = False
+                                base["error"] = f"بوابة {gate}: HTTP {gr.status_code}"
+                    except Exception as e:
+                        base["ok"] = False
+                        base["error"] = f"{gate}: {type(e).__name__}"
+            return p, base
 
     return await asyncio.gather(*(one(p) for p in items))
 
 
-# ─────────────────────────── التدوير ───────────────────────────
 class Pool:
-    """دوران دائري لكل مستخدم على حدة."""
-
     def __init__(self):
         self._idx = {}
 
