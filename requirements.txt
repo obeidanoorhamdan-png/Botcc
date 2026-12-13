@@ -8,3 +8,4 @@ fake-useragent
 aiohttp
 requests-toolbelt
 user-agent
+psycopg2-binary
