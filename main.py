@@ -1,4 +1,4 @@
-"""بوت فحص البطاقات — نسخة نهائية + PayPal Direct."""
+"""بوت فحص البطاقات — نسخة نهائية + كل الحلول."""
 import asyncio
 import html
 import io
@@ -39,6 +39,7 @@ MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
 MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
 BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
 SINGLE_TIMEOUT = int(os.getenv("SINGLE_TIMEOUT", "90"))
+PROXY_TRIES = int(os.getenv("PROXY_TRIES", "3"))
 STARTED = time.time()
 
 SEM = asyncio.Semaphore(CONC)
@@ -131,8 +132,7 @@ WELCOME = (
     "💎 <code>/mppd</code> — PayPal Direct ملف\n"
     "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
     "👤 <code>/me</code> — حسابي\n\n"
-    "💡 استخدم <code>.chk</code> بدلاً من <code>/chk</code>\n"
-    "💡 البوت يستخدم بروكسياته تلقائياً — لا تحتاج إدخال بروكسي"
+    "💡 البوت يستخدم بروكسياته تلقائياً"
 )
 
 
@@ -154,7 +154,6 @@ async def start(update: Update, _):
             reply_markup=kb_main(update.effective_user.id))
     except Exception as e:
         log.exception("start error: %s", e)
-        await update.message.reply_text("⚠️ خطأ، حاول مرة أخرى.")
 
 
 async def me_cmd(update: Update, _):
@@ -223,8 +222,7 @@ async def help_text():
         "💳 <code>/mpp</code> — PayPal ملف\n"
         "💎 <code>/mppd</code> — PayPal Direct ملف\n"
         "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
-        "👤 <code>/me</code> — حسابي\n\n"
-        "💡 البوت يستخدم بروكسياته تلقائياً للفحص"
+        "👤 <code>/me</code> — حسابي"
     )
 
 
@@ -370,8 +368,8 @@ async def push_hit(bot, user_tg, r):
 ICONS = {"CHARGED": "✅", "APPROVED": "⚡", "LIVE": "⚡", "3DS": "🔐",
          "DECLINED": "❌", "UNKNOWN": "⚠️", "ERROR": "🛠"}
 
-NET_ERRORS = ("Timeout", "ConnectError", "ProxyError", "ReadError",
-              "RemoteProtocolError", "مهلة", "ConnectTimeout")
+PROXY_ERRORS = ("proxy", "connection", "disconnected", "aborted", "tunnel",
+                "remote end", "timeout", "مهلة")
 
 
 def rtext(r):
@@ -385,6 +383,13 @@ def rtext(r):
         L.append(f"📝 {html.escape(r['message'][:200])}")
     L.append(f"⏱ {r.get('elapsed', 0)}s")
     return "\n".join(L)
+
+
+def is_proxy_error(r):
+    if r.get("status") != "ERROR":
+        return False
+    msg = (r.get("message") or "").lower()
+    return any(k in msg for k in PROXY_ERRORS)
 
 
 def progress_bar(done, total, width=20):
@@ -426,11 +431,10 @@ async def gate(update, u, n):
 
 
 def get_proxy_for_user(u):
-    """يرجع بروكسي تلقائياً من المخزون."""
     rows = DB.proxies_of(u["tg_id"])
     if rows:
         px = PX.POOL.next(u["tg_id"], rows)
-        return px["url"] if px else None
+        return px
     return None
 
 
@@ -440,6 +444,55 @@ async def no_proxy_msg(update):
         "لم تكتمل دورة الجلب بعد. حاول بعد دقيقة.\n"
         "📞 أو تواصل مع الأدمن.",
         parse_mode=ParseMode.HTML)
+
+
+async def proxy_dead_msg(update):
+    return await update.message.reply_text(
+        "⚠️ <b>البروكسيات الحالية ميتة</b>\n\n"
+        "🔧 الإدارة تعمل على تحديثها.\n"
+        "⏳ حاول بعد 5-10 دقائق.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_main(update.effective_user.id))
+
+
+async def try_with_proxies(update, u, check_fn, *args, **kwargs):
+    """يحاول الفحص بعدة بروكسيات حتى ينجح."""
+    rows = DB.proxies_of(u["tg_id"])
+    if not rows:
+        await no_proxy_msg(update)
+        return None
+
+    tries = min(PROXY_TRIES, len(rows))
+    last_r = None
+
+    for i in range(tries):
+        px = PX.POOL.next(u["tg_id"], rows)
+        if not px:
+            continue
+        proxy_url = px["url"]
+
+        try:
+            r = await asyncio.wait_for(
+                check_fn(*args, proxy=proxy_url, log=log.info, **kwargs),
+                timeout=SINGLE_TIMEOUT)
+        except asyncio.TimeoutError:
+            r = {"status": "ERROR", "message": "مهلة", "card": "",
+                 "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url}
+        except Exception as e:
+            r = {"status": "ERROR", "message": f"{type(e).__name__}",
+                 "card": "", "elapsed": 0, "proxy": proxy_url}
+
+        proxy_fail = is_proxy_error(r)
+        try:
+            DB.report_proxy(px["id"], not proxy_fail)
+        except Exception:
+            pass
+
+        last_r = r
+        if not proxy_fail:
+            break
+
+    return last_r
 
 
 # ---------------- Shopify ----------------
@@ -468,14 +521,34 @@ async def run_single_shopify(update, u, site, card, mode):
         return
     BUSY.add(u["tg_id"])
     try:
-        proxy_url = get_proxy_for_user(u)
-        if not proxy_url:
+        rows = DB.proxies_of(u["tg_id"])
+        if not rows:
             return await no_proxy_msg(update)
 
         m = await update.message.reply_text(
             f"🔄 فحص Shopify {html.escape(mask(card))}...",
             parse_mode=ParseMode.HTML)
-        r = await do_check_shopify(card, site, mode, u["tg_id"], proxy_url)
+
+        tries = min(PROXY_TRIES, len(rows))
+        r = None
+        for i in range(tries):
+            px = PX.POOL.next(u["tg_id"], rows)
+            if not px:
+                continue
+            try:
+                r = await asyncio.wait_for(
+                    do_check_shopify(card, site, mode, u["tg_id"], px["url"]),
+                    timeout=SINGLE_TIMEOUT + 10)
+            except asyncio.TimeoutError:
+                r = {"status": "ERROR", "message": "مهلة", "card": mask(card),
+                     "elapsed": SINGLE_TIMEOUT, "proxy": px["url"]}
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            if not is_proxy_error(r):
+                break
+
+        if is_proxy_error(r):
+            return await proxy_dead_msg(update)
+
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
                           parse_mode=ParseMode.HTML, reply_markup=kb_main(u["tg_id"]),
@@ -500,8 +573,8 @@ async def run_bulk_shopify(update, u, site, raw, mode):
     if not cards:
         return await update.message.reply_text("❌ لا بطاقات صالحة.")
 
-    proxy_url = get_proxy_for_user(u)
-    if not proxy_url:
+    rows = DB.proxies_of(u["tg_id"])
+    if not rows:
         return await no_proxy_msg(update)
 
     allowed = await gate(update, u, len(cards))
@@ -532,12 +605,18 @@ async def run_bulk_shopify(update, u, site, raw, mode):
 
     async def one(c):
         try:
-            return await asyncio.wait_for(
-                do_check_shopify(c, site, mode, tg, proxy_url),
+            px = PX.POOL.next(tg, rows)
+            if not px:
+                return {"status": "ERROR", "message": "لا بروكسي", "card": mask(c),
+                        "elapsed": 0, "proxy": "-"}
+            r = await asyncio.wait_for(
+                do_check_shopify(c, site, mode, tg, px["url"]),
                 timeout=SINGLE_TIMEOUT + 10)
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            return r
         except asyncio.TimeoutError:
             return {"status": "ERROR", "message": "مهلة", "card": mask(c),
-                    "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url}
+                    "elapsed": SINGLE_TIMEOUT, "proxy": "-"}
 
     tasks = [asyncio.create_task(one(c)) for c in cards]
     try:
@@ -628,8 +707,8 @@ async def run_single_braintree(update, u, card):
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
 
-        proxy_url = get_proxy_for_user(u)
-        if not proxy_url:
+        rows = DB.proxies_of(u["tg_id"])
+        if not rows:
             return await no_proxy_msg(update)
 
         m = await update.message.reply_text(
@@ -654,21 +733,37 @@ async def run_single_braintree(update, u, card):
 
         prog_task = asyncio.create_task(progress_updater())
         try:
-            r = await asyncio.wait_for(
-                BRAINTREE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
-                                proxy=proxy_url, log=log.info),
-                timeout=SINGLE_TIMEOUT)
-        except asyncio.TimeoutError:
-            r = {"status": "ERROR", "card": mask(card),
-                 "message": f"انتهت المهلة ({SINGLE_TIMEOUT}s)",
-                 "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
-                 "site": "vitabase.com"}
+            tries = min(PROXY_TRIES, len(rows))
+            r = None
+            for i in range(tries):
+                px = PX.POOL.next(u["tg_id"], rows)
+                if not px:
+                    continue
+                try:
+                    r = await asyncio.wait_for(
+                        BRAINTREE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                                        proxy=px["url"], log=log.info),
+                        timeout=SINGLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    r = {"status": "ERROR", "message": "مهلة",
+                         "card": mask(card), "elapsed": SINGLE_TIMEOUT,
+                         "proxy": px["url"], "site": "vitabase.com"}
+                except Exception as e:
+                    r = {"status": "ERROR", "message": f"{type(e).__name__}",
+                         "card": mask(card), "elapsed": 0,
+                         "proxy": px["url"], "site": "vitabase.com"}
+                DB.report_proxy(px["id"], not is_proxy_error(r))
+                if not is_proxy_error(r):
+                    break
         finally:
             prog_task.cancel()
             try:
                 await prog_task
             except asyncio.CancelledError:
                 pass
+
+        if is_proxy_error(r):
+            return await proxy_dead_msg(update)
 
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
@@ -695,8 +790,8 @@ async def run_bulk_braintree(update, u, raw):
     if not cards:
         return await update.message.reply_text("❌ لا بطاقات صالحة.")
 
-    proxy_url = get_proxy_for_user(u)
-    if not proxy_url:
+    rows = DB.proxies_of(u["tg_id"])
+    if not rows:
         return await no_proxy_msg(update)
 
     allowed = await gate(update, u, len(cards))
@@ -725,18 +820,23 @@ async def run_bulk_braintree(update, u, raw):
 
     async def one(c):
         try:
-            return await asyncio.wait_for(
+            px = PX.POOL.next(tg, rows)
+            if not px:
+                return {"status": "ERROR", "message": "لا بروكسي", "card": mask(c["cc"]),
+                        "elapsed": 0, "proxy": "-", "site": "vitabase.com"}
+            r = await asyncio.wait_for(
                 BRAINTREE.check(c["cc"], c["mm"], c["yy"], c["cvv"],
-                                proxy=proxy_url, log=log.info),
+                                proxy=px["url"], log=log.info),
                 timeout=SINGLE_TIMEOUT)
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            return r
         except asyncio.TimeoutError:
             return {"status": "ERROR", "message": "مهلة", "card": mask(c["cc"]),
-                    "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
-                    "site": "vitabase.com"}
+                    "elapsed": SINGLE_TIMEOUT, "proxy": "-", "site": "vitabase.com"}
         except Exception as e:
             return {"status": "ERROR", "message": f"{type(e).__name__}",
                     "card": mask(c["cc"]), "elapsed": 0,
-                    "proxy": proxy_url, "site": "vitabase.com"}
+                    "proxy": "-", "site": "vitabase.com"}
 
     tasks = [asyncio.create_task(one(c)) for c in cards]
     try:
@@ -827,8 +927,8 @@ async def run_single_paypal(update, u, card):
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
 
-        proxy_url = get_proxy_for_user(u)
-        if not proxy_url:
+        rows = DB.proxies_of(u["tg_id"])
+        if not rows:
             return await no_proxy_msg(update)
 
         m = await update.message.reply_text(
@@ -853,21 +953,37 @@ async def run_single_paypal(update, u, card):
 
         prog_task = asyncio.create_task(progress_updater())
         try:
-            r = await asyncio.wait_for(
-                PAYPAL.check(p["cc"], p["mm"], p["yy"], p["cvv"],
-                             proxy=proxy_url, log=log.info),
-                timeout=SINGLE_TIMEOUT)
-        except asyncio.TimeoutError:
-            r = {"status": "ERROR", "card": mask(card),
-                 "message": f"انتهت المهلة ({SINGLE_TIMEOUT}s)",
-                 "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
-                 "site": "scienceforthechurch.org"}
+            tries = min(PROXY_TRIES, len(rows))
+            r = None
+            for i in range(tries):
+                px = PX.POOL.next(u["tg_id"], rows)
+                if not px:
+                    continue
+                try:
+                    r = await asyncio.wait_for(
+                        PAYPAL.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                                     proxy=px["url"], log=log.info),
+                        timeout=SINGLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    r = {"status": "ERROR", "message": "مهلة",
+                         "card": mask(card), "elapsed": SINGLE_TIMEOUT,
+                         "proxy": px["url"], "site": "scienceforthechurch.org"}
+                except Exception as e:
+                    r = {"status": "ERROR", "message": f"{type(e).__name__}",
+                         "card": mask(card), "elapsed": 0,
+                         "proxy": px["url"], "site": "scienceforthechurch.org"}
+                DB.report_proxy(px["id"], not is_proxy_error(r))
+                if not is_proxy_error(r):
+                    break
         finally:
             prog_task.cancel()
             try:
                 await prog_task
             except asyncio.CancelledError:
                 pass
+
+        if is_proxy_error(r):
+            return await proxy_dead_msg(update)
 
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
@@ -894,8 +1010,8 @@ async def run_bulk_paypal(update, u, raw):
     if not cards:
         return await update.message.reply_text("❌ لا بطاقات صالحة.")
 
-    proxy_url = get_proxy_for_user(u)
-    if not proxy_url:
+    rows = DB.proxies_of(u["tg_id"])
+    if not rows:
         return await no_proxy_msg(update)
 
     allowed = await gate(update, u, len(cards))
@@ -924,18 +1040,24 @@ async def run_bulk_paypal(update, u, raw):
 
     async def one(c):
         try:
-            return await asyncio.wait_for(
+            px = PX.POOL.next(tg, rows)
+            if not px:
+                return {"status": "ERROR", "message": "لا بروكسي", "card": mask(c["cc"]),
+                        "elapsed": 0, "proxy": "-", "site": "scienceforthechurch.org"}
+            r = await asyncio.wait_for(
                 PAYPAL.check(c["cc"], c["mm"], c["yy"], c["cvv"],
-                             proxy=proxy_url, log=log.info),
+                             proxy=px["url"], log=log.info),
                 timeout=SINGLE_TIMEOUT)
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            return r
         except asyncio.TimeoutError:
             return {"status": "ERROR", "message": "مهلة", "card": mask(c["cc"]),
-                    "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
+                    "elapsed": SINGLE_TIMEOUT, "proxy": "-",
                     "site": "scienceforthechurch.org"}
         except Exception as e:
             return {"status": "ERROR", "message": f"{type(e).__name__}",
                     "card": mask(c["cc"]), "elapsed": 0,
-                    "proxy": proxy_url, "site": "scienceforthechurch.org"}
+                    "proxy": "-", "site": "scienceforthechurch.org"}
 
     tasks = [asyncio.create_task(one(c)) for c in cards]
     try:
@@ -1026,8 +1148,8 @@ async def run_single_paypal_direct(update, u, card):
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
 
-        proxy_url = get_proxy_for_user(u)
-        if not proxy_url:
+        rows = DB.proxies_of(u["tg_id"])
+        if not rows:
             return await no_proxy_msg(update)
 
         m = await update.message.reply_text(
@@ -1052,21 +1174,37 @@ async def run_single_paypal_direct(update, u, card):
 
         prog_task = asyncio.create_task(progress_updater())
         try:
-            r = await asyncio.wait_for(
-                PAYPAL_DIRECT.check(p["cc"], p["mm"], p["yy"], p["cvv"],
-                                    proxy=proxy_url, log=log.info),
-                timeout=SINGLE_TIMEOUT)
-        except asyncio.TimeoutError:
-            r = {"status": "ERROR", "card": mask(card),
-                 "message": f"انتهت المهلة ({SINGLE_TIMEOUT}s)",
-                 "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
-                 "site": "switchupcb.com"}
+            tries = min(PROXY_TRIES, len(rows))
+            r = None
+            for i in range(tries):
+                px = PX.POOL.next(u["tg_id"], rows)
+                if not px:
+                    continue
+                try:
+                    r = await asyncio.wait_for(
+                        PAYPAL_DIRECT.check(p["cc"], p["mm"], p["yy"], p["cvv"],
+                                            proxy=px["url"], log=log.info),
+                        timeout=SINGLE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    r = {"status": "ERROR", "message": "مهلة",
+                         "card": mask(card), "elapsed": SINGLE_TIMEOUT,
+                         "proxy": px["url"], "site": "switchupcb.com"}
+                except Exception as e:
+                    r = {"status": "ERROR", "message": f"{type(e).__name__}",
+                         "card": mask(card), "elapsed": 0,
+                         "proxy": px["url"], "site": "switchupcb.com"}
+                DB.report_proxy(px["id"], not is_proxy_error(r))
+                if not is_proxy_error(r):
+                    break
         finally:
             prog_task.cancel()
             try:
                 await prog_task
             except asyncio.CancelledError:
                 pass
+
+        if is_proxy_error(r):
+            return await proxy_dead_msg(update)
 
         DB.add_usage(u["tg_id"], 1)
         await m.edit_text(rtext(r) + "\n\n" + quota_line(DB.get_user(u['tg_id'])),
@@ -1093,8 +1231,8 @@ async def run_bulk_paypal_direct(update, u, raw):
     if not cards:
         return await update.message.reply_text("❌ لا بطاقات صالحة.")
 
-    proxy_url = get_proxy_for_user(u)
-    if not proxy_url:
+    rows = DB.proxies_of(u["tg_id"])
+    if not rows:
         return await no_proxy_msg(update)
 
     allowed = await gate(update, u, len(cards))
@@ -1123,18 +1261,24 @@ async def run_bulk_paypal_direct(update, u, raw):
 
     async def one(c):
         try:
-            return await asyncio.wait_for(
+            px = PX.POOL.next(tg, rows)
+            if not px:
+                return {"status": "ERROR", "message": "لا بروكسي", "card": mask(c["cc"]),
+                        "elapsed": 0, "proxy": "-", "site": "switchupcb.com"}
+            r = await asyncio.wait_for(
                 PAYPAL_DIRECT.check(c["cc"], c["mm"], c["yy"], c["cvv"],
-                                    proxy=proxy_url, log=log.info),
+                                    proxy=px["url"], log=log.info),
                 timeout=SINGLE_TIMEOUT)
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            return r
         except asyncio.TimeoutError:
             return {"status": "ERROR", "message": "مهلة", "card": mask(c["cc"]),
-                    "elapsed": SINGLE_TIMEOUT, "proxy": proxy_url,
+                    "elapsed": SINGLE_TIMEOUT, "proxy": "-",
                     "site": "switchupcb.com"}
         except Exception as e:
             return {"status": "ERROR", "message": f"{type(e).__name__}",
                     "card": mask(c["cc"]), "elapsed": 0,
-                    "proxy": proxy_url, "site": "switchupcb.com"}
+                    "proxy": "-", "site": "switchupcb.com"}
 
     tasks = [asyncio.create_task(one(c)) for c in cards]
     try:
@@ -1220,13 +1364,9 @@ async def chk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if len(a) >= 2:
-        site = a[0]
-        card = a[1]
-        mode = "charge"
-        return await run_single_shopify(update, u, site, card, mode)
+        return await run_single_shopify(update, u, a[0], a[1], "charge")
     return await update.message.reply_text(
-        "📖 <b>الاستخدام:</b>\n"
-        "<code>/chk site.com 4242...</code>",
+        "📖 <b>الاستخدام:</b>\n<code>/chk site.com 4242...</code>",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_main(u["tg_id"]))
 
@@ -1235,79 +1375,64 @@ async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if a:
-        site = a[0]
-        STATE[u["tg_id"]] = {"step": "shopify_file", "site": site}
+        STATE[u["tg_id"]] = {"step": "shopify_file", "site": a[0]}
         return await update.message.reply_text(
-            f"📄 أرسل ملف .txt\n🌐 {html.escape(site)}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb_cancel())
+            f"📄 أرسل ملف .txt\n🌐 {html.escape(a[0])}",
+            parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
     STATE[u["tg_id"]] = {"step": "shopify_site"}
-    return await update.message.reply_text(
-        "🔗 أرسل رابط المتجر:",
-        reply_markup=kb_cancel())
+    return await update.message.reply_text("🔗 أرسل رابط المتجر:",
+                                           reply_markup=kb_cancel())
 
 
 async def st_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if len(a) >= 1:
-        card = a[0]
-        return await run_single_braintree(update, u, card)
+        return await run_single_braintree(update, u, a[0])
     STATE[u["tg_id"]] = {"step": "braintree_card"}
     return await update.message.reply_text(
         "💳 أرسل البطاقة\nمثال: <code>5143...|04|30|340</code>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_cancel())
+        parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
 
 
 async def mst_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     STATE[u["tg_id"]] = {"step": "braintree_file"}
-    return await update.message.reply_text(
-        "📄 أرسل ملف .txt",
-        reply_markup=kb_cancel())
+    return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
 
 
 async def pp_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if len(a) >= 1:
-        card = a[0]
-        return await run_single_paypal(update, u, card)
+        return await run_single_paypal(update, u, a[0])
     STATE[u["tg_id"]] = {"step": "paypal_card"}
     return await update.message.reply_text(
         "💰 أرسل البطاقة\nمثال: <code>5143...|04|30|340</code>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_cancel())
+        parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
 
 
 async def mpp_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     STATE[u["tg_id"]] = {"step": "paypal_file"}
-    return await update.message.reply_text(
-        "📄 أرسل ملف .txt",
-        reply_markup=kb_cancel())
+    return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
 
 
 async def ppd_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if len(a) >= 1:
-        card = a[0]
-        return await run_single_paypal_direct(update, u, card)
+        return await run_single_paypal_direct(update, u, a[0])
     STATE[u["tg_id"]] = {"step": "paypal_direct_card"}
     return await update.message.reply_text(
         "💎 أرسل البطاقة\nمثال: <code>5143...|04|30|340</code>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_cancel())
+        parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
 
 
 async def mppd_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     STATE[u["tg_id"]] = {"step": "paypal_direct_file"}
-    return await update.message.reply_text(
-        "📄 أرسل ملف .txt",
-        reply_markup=kb_cancel())
+    return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
 
 
 # ---------------- dot commands ----------------
@@ -1318,7 +1443,6 @@ async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     parts = text[1:].split(None, 1)
     cmd = parts[0].lower()
     rest = parts[1] if len(parts) > 1 else ""
-
     ctx.args = rest.split() if rest else []
 
     if cmd == "chk":
@@ -1358,8 +1482,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                          reply_markup=kb_main(tg))
     if d == "cancel":
         STATE.pop(tg, None)
-        return await q.edit_message_text("تم الإلغاء.",
-                                         reply_markup=kb_main(tg))
+        return await q.edit_message_text("تم الإلغاء.", reply_markup=kb_main(tg))
     if d == "me":
         eff = DB.effective(u)
         exp = time.strftime("%Y-%m-%d", time.localtime(eff["expires_at"])) if eff["expires_at"] else "—"
@@ -1392,8 +1515,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             ]))
     if d == "help":
         return await q.edit_message_text(
-            await help_text(), parse_mode=ParseMode.HTML,
-            reply_markup=kb_back())
+            await help_text(), parse_mode=ParseMode.HTML, reply_markup=kb_back())
     if d == "redeem":
         STATE[tg] = {"step": "redeem"}
         return await q.edit_message_text("🔑 أرسل المفتاح:", reply_markup=kb_cancel())
@@ -1433,8 +1555,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         st["step"] = "shopify_file"
         return await update.message.reply_text(
             f"📄 أرسل ملف .txt\n🌐 {html.escape(t)}",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb_cancel())
+            parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
 
     if not st:
         return await update.message.reply_text(
@@ -1444,8 +1565,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "• <code>/pp card</code> — PayPal\n"
             "• <code>/ppd card</code> — PayPal Direct\n"
             "• <code>/me</code> — حسابي",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb_main(tg))
+            parse_mode=ParseMode.HTML, reply_markup=kb_main(tg))
 
 
 async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1470,13 +1590,10 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if step == "braintree_file":
         return await run_bulk_braintree(update, u, raw)
-
     if step == "paypal_file":
         return await run_bulk_paypal(update, u, raw)
-
     if step == "paypal_direct_file":
         return await run_bulk_paypal_direct(update, u, raw)
-
     if step == "shopify_file":
         return await run_bulk_shopify(update, u, site, raw, "charge")
 
@@ -1497,8 +1614,7 @@ async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not a or a[0] not in DB.DURATIONS:
         return await update.message.reply_text(
             "مثال: <code>/genkey 30d 5</code>\nالمدد: <code>"
-            + " ".join(DB.DURATIONS) + "</code>",
-            parse_mode=ParseMode.HTML)
+            + " ".join(DB.DURATIONS) + "</code>", parse_mode=ParseMode.HTML)
     count = min(int(a[1]), 50) if len(a) > 1 and a[1].isdigit() else 1
     dev = int(a[2]) if len(a) > 2 and a[2].isdigit() else None
     codes = DB.new_keys(a[0], count, update.effective_user.id, dev)
