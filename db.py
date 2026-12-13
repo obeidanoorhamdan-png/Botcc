@@ -1,16 +1,31 @@
-"""طبقة التخزين — SQLite."""
+"""طبقة التخزين — PostgreSQL (Aiven) أو SQLite احتياطياً."""
 import os
 import secrets
-import sqlite3
 import threading
 import time
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# كشف Aiven / PostgreSQL
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+if USE_PG:
+    try:
+        import psycopg2
+        import psycopg2.pool
+        from psycopg2.extras import RealDictCursor
+    except ImportError:
+        USE_PG = False
+
+if not USE_PG:
+    import sqlite3
 
 DB_PATH = os.getenv("DB_PATH", "data.db")
 LOCK = threading.RLock()
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
 DURATIONS = {"1d": 1, "3d": 3, "7d": 7, "14d": 14, "30d": 30,
              "90d": 90, "365d": 365, "LTD": 36500}
-
 FREE_DAILY = int(os.getenv("FREE_DAILY", "1000"))
 PRO_DAILY = int(os.getenv("PRO_DAILY", "200000"))
 
@@ -31,7 +46,42 @@ SUBSCRIPTION_PLANS = {
     "365d": {"name": "سنة",     "price": 250.0, "days": 365},
 }
 
-SCHEMA = """
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS users(
+  tg_id BIGINT PRIMARY KEY,
+  username TEXT, first_name TEXT, lang TEXT, premium INTEGER DEFAULT 0,
+  plan TEXT DEFAULT 'free', key TEXT, max_devices INTEGER DEFAULT 1,
+  quota_day TEXT, quota_used INTEGER DEFAULT 0,
+  created_at DOUBLE PRECISION, last_seen DOUBLE PRECISION
+);
+CREATE TABLE IF NOT EXISTS keys(
+  code TEXT PRIMARY KEY, days INTEGER, label TEXT, plan TEXT DEFAULT 'pro',
+  max_devices INTEGER DEFAULT 1, slots INTEGER DEFAULT 1,
+  created_by BIGINT, created_at DOUBLE PRECISION,
+  expires_at DOUBLE PRECISION, revoked INTEGER DEFAULT 0, note TEXT
+);
+CREATE TABLE IF NOT EXISTS devices(
+  key TEXT, tg_id BIGINT, label TEXT, added_at DOUBLE PRECISION,
+  PRIMARY KEY(key, tg_id)
+);
+CREATE TABLE IF NOT EXISTS proxies(
+  id SERIAL PRIMARY KEY, tg_id BIGINT, raw TEXT, url TEXT,
+  host TEXT, port INTEGER, latency INTEGER,
+  oks INTEGER DEFAULT 0, fails INTEGER DEFAULT 0, streak INTEGER DEFAULT 0,
+  disabled INTEGER DEFAULT 0, added_at DOUBLE PRECISION, checked_at DOUBLE PRECISION,
+  UNIQUE(tg_id, url)
+);
+CREATE INDEX IF NOT EXISTS ix_proxies_user ON proxies(tg_id, disabled);
+CREATE TABLE IF NOT EXISTS purchases(
+  id SERIAL PRIMARY KEY, tg_id BIGINT NOT NULL,
+  item_type TEXT NOT NULL, item_id TEXT,
+  amount DOUBLE PRECISION DEFAULT 0, status TEXT DEFAULT 'pending',
+  created_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS ix_purchases_user ON purchases(tg_id);
+"""
+
+SCHEMA_SQLITE = """
 CREATE TABLE IF NOT EXISTS users(
   tg_id INTEGER PRIMARY KEY,
   username TEXT, first_name TEXT, lang TEXT, premium INTEGER DEFAULT 0,
@@ -42,8 +92,8 @@ CREATE TABLE IF NOT EXISTS users(
 CREATE TABLE IF NOT EXISTS keys(
   code TEXT PRIMARY KEY, days INTEGER, label TEXT, plan TEXT DEFAULT 'pro',
   max_devices INTEGER DEFAULT 1, slots INTEGER DEFAULT 1,
-  created_by INTEGER,
-  created_at REAL, expires_at REAL, revoked INTEGER DEFAULT 0, note TEXT
+  created_by INTEGER, created_at REAL, expires_at REAL,
+  revoked INTEGER DEFAULT 0, note TEXT
 );
 CREATE TABLE IF NOT EXISTS devices(
   key TEXT, tg_id INTEGER, label TEXT, added_at REAL,
@@ -58,49 +108,85 @@ CREATE TABLE IF NOT EXISTS proxies(
 );
 CREATE INDEX IF NOT EXISTS ix_proxies_user ON proxies(tg_id, disabled);
 CREATE TABLE IF NOT EXISTS purchases(
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  tg_id INTEGER NOT NULL,
-  item_type TEXT NOT NULL,
-  item_id TEXT,
-  amount REAL DEFAULT 0,
-  status TEXT DEFAULT 'pending',
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL,
+  item_type TEXT NOT NULL, item_id TEXT,
+  amount REAL DEFAULT 0, status TEXT DEFAULT 'pending',
   created_at REAL
 );
 CREATE INDEX IF NOT EXISTS ix_purchases_user ON purchases(tg_id);
 """
 
+_pg_pool = None
+
 
 def _con():
+    global _pg_pool
+    if USE_PG:
+        if _pg_pool is None:
+            # Aiven يتطلب SSL
+            dsn = DATABASE_URL
+            if "sslmode" not in dsn:
+                dsn += "?sslmode=require" if "?" not in dsn else "&sslmode=require"
+            _pg_pool = psycopg2.pool.SimpleConnectionPool(
+                1, 20, dsn, cursor_factory=RealDictCursor
+            )
+        return _pg_pool.getconn()
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=30000")
-    c.execute("PRAGMA foreign_keys=ON")
     return c
+
+
+def _release(c):
+    if USE_PG:
+        try:
+            _pg_pool.putconn(c)
+        except Exception:
+            pass
+    else:
+        c.close()
 
 
 def init():
     with LOCK:
         c = _con()
-        c.executescript(SCHEMA)
-        # migration: إضافة slots إذا لم يوجد
         try:
-            c.execute("ALTER TABLE keys ADD COLUMN slots INTEGER DEFAULT 1")
-        except sqlite3.OperationalError:
-            pass
-        c.commit()
-        c.close()
+            cur = c.cursor()
+            schema = SCHEMA_PG if USE_PG else SCHEMA_SQLITE
+            for stmt in schema.split(";"):
+                s = stmt.strip()
+                if s:
+                    try:
+                        cur.execute(s)
+                    except Exception as e:
+                        print(f"[db init] skip: {e}")
+            c.commit()
+            # migration: slots
+            try:
+                cur.execute("ALTER TABLE keys ADD COLUMN slots INTEGER DEFAULT 1")
+                c.commit()
+            except Exception:
+                pass
+        finally:
+            _release(c)
 
 
 def q(sql, args=()):
     with LOCK:
         c = _con()
         try:
-            cur = c.execute(sql, args)
+            cur = c.cursor()
+            if USE_PG:
+                sql = sql.replace("?", "%s")
+            cur.execute(sql, args)
             c.commit()
-            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            if cur.description:
+                rows = [dict(r) for r in cur.fetchall()]
+            else:
+                rows = []
         finally:
-            c.close()
+            _release(c)
         return rows
 
 
@@ -127,6 +213,7 @@ def _norm_code(code):
 # ---------------- users ----------------
 def sync_user(u):
     with LOCK:
+        # UPSERT works in both PG and SQLite 3.24+
         q("""INSERT INTO users(tg_id,username,first_name,lang,premium,created_at,last_seen)
              VALUES(?,?,?,?,?,?,?)
              ON CONFLICT(tg_id) DO UPDATE SET
@@ -146,14 +233,12 @@ def effective(user):
         return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
     if not user.get("key"):
         return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
-
     k = q1("SELECT * FROM keys WHERE code=?", (user["key"],))
     if not k or k["revoked"] or (k["expires_at"] or 0) < time.time():
         with LOCK:
             q("UPDATE users SET key=NULL, plan='free', max_devices=1 WHERE tg_id=?",
               (user["tg_id"],))
         return {"plan": "free", "max_devices": 1, "key": None, "expires_at": None}
-
     return {"plan": "pro", "max_devices": k["max_devices"],
             "key": k["code"], "expires_at": k["expires_at"]}
 
@@ -179,7 +264,8 @@ def add_usage(tg_id, n):
     with LOCK:
         r = q1("SELECT quota_day FROM users WHERE tg_id=?", (tg_id,))
         if not r or r["quota_day"] != today():
-            q("UPDATE users SET quota_day=?, quota_used=? WHERE tg_id=?", (today(), n, tg_id))
+            q("UPDATE users SET quota_day=?, quota_used=? WHERE tg_id=?",
+              (today(), n, tg_id))
         else:
             q("UPDATE users SET quota_used=quota_used+? WHERE tg_id=?", (n, tg_id))
 
@@ -253,29 +339,22 @@ def redeem(tg_id, code):
         return False, "🚫 المفتاح ملغى."
     if (k["expires_at"] or 0) < time.time():
         return False, "⌛️ المفتاح منتهي."
-
     key_code = k["code"]
     max_devices = k.get("max_devices") or 1
     slots = k.get("slots") or 1
-
     devs = q("SELECT * FROM devices WHERE key=?", (key_code,))
     ids = [d["tg_id"] for d in devs]
-
     if tg_id in ids:
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
           (key_code, max_devices, tg_id))
-        return True, (f"✅ <b>المفتاح مفعّل بالفعل</b>\n"
-                      f"🔑 <code>{key_code}</code>")
-
+        return True, f"✅ <b>المفتاح مفعّل بالفعل</b>\n🔑 <code>{key_code}</code>"
     if len(devs) >= slots:
         return False, f"🔒 المفتاح مستهلك ({len(devs)}/{slots} مستخدم)."
-
     with LOCK:
         q("INSERT OR REPLACE INTO devices(key,tg_id,label,added_at) VALUES(?,?,?,?)",
           (key_code, tg_id, str(tg_id), time.time()))
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
           (key_code, max_devices, tg_id))
-
     return True, (f"✅ <b>تم التفعيل</b>\n"
                   f"🔑 <code>{key_code}</code>\n"
                   f"📦 {k['label']} · {len(devs) + 1}/{slots} مستخدم · {max_devices} جهاز")
