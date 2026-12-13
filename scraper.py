@@ -1,9 +1,10 @@
 """SMART BATCH PROXY SCRAPER — خدمة خلفية للبوت.
 المطور: Eng Obeida Hamdan © 2024
 يحفظ تلقائياً في db.py بدون تدخل المستخدم.
++ فحص جودة ضد بوابات الفحص (vitabase.com, switchupcb.com)
 """
 import asyncio
-import json
+import concurrent.futures
 import logging
 import math
 import os
@@ -53,14 +54,22 @@ CONFIRM_ENDPOINTS = [
     {"url": "https://jsonip.com/", "type": "json", "name": "jsonip", "key": "ip"},
 ]
 
+# ✅ فحص جودة ضد بوابات الفحص
+QUALITY_TARGETS = [
+    "https://vitabase.com/product/digestive-enzyme",
+    "https://switchupcb.com/shop/i-buy/",
+    "https://cucciobeauty.co.uk/my-account/",
+]
+
 # توقيت الخدمة
-SCRAPE_INTERVAL = int(os.getenv("SCRAPE_INTERVAL", "1800"))  # كل 30 دقيقة
+SCRAPE_INTERVAL = int(os.getenv("SCRAPE_INTERVAL", "1800"))
 BATCH_SIZE = int(os.getenv("SCRAPE_BATCH_SIZE", "50"))
 MAX_WORKERS = int(os.getenv("SCRAPE_WORKERS", "20"))
 CONFIRM_TIMEOUT = int(os.getenv("SCRAPE_CONFIRM_TIMEOUT", "6"))
 MIN_VALID = int(os.getenv("SCRAPE_MIN_VALID", "3"))
-TARGET_USER = os.getenv("SCRAPE_TARGET_USER", "0")  # 0 = كل المستخدمين
+TARGET_USER = os.getenv("SCRAPE_TARGET_USER", "0")
 MAX_STORE = int(os.getenv("SCRAPE_MAX_STORE", "200"))
+QUALITY_CHECK = os.getenv("SCRAPE_QUALITY_CHECK", "1") == "1"
 
 UA_LIST = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -156,7 +165,6 @@ def scrape_all() -> List[Dict]:
             time.sleep(random.uniform(0.5, 1.2))
         except Exception as e:
             log.warning("scraper: %s → %s", src[:50], type(e).__name__)
-    # إزالة التكرار
     seen, uniq = set(), []
     for p in all_p:
         k = f"{p['ip']}:{p['port']}"
@@ -212,9 +220,27 @@ def _confirm_one(proxy: Dict) -> Dict | None:
     return {"ok": False}
 
 
-# ─────────────────────────── حفظ في DB ───────────────────────────
+def _quality_check(proxy: Dict) -> bool:
+    """✅ فحص جودة: هل البروكسي يدعم HTTPS لبوابات الفحص؟"""
+    if not QUALITY_CHECK:
+        return True
+    cfg = {"http": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}",
+           "https": f"{proxy['type']}://{proxy['ip']}:{proxy['port']}"}
+    headers = {"User-Agent": _ua(), "Connection": "close",
+               "Accept": "text/html,*/*"}
+    for target in QUALITY_TARGETS:
+        try:
+            r = requests.get(target, proxies=cfg, timeout=10,
+                             headers=headers, verify=False, allow_redirects=True)
+            if r.status_code < 500:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# ─────────────────────────── حفظ ───────────────────────────
 def _store(proxy: Dict, latency: int):
-    """يحفظ في db.py للمستخدم الهدف أو لكل المستخدمين."""
     url = f"{proxy['type']}://{proxy['ip']}:{proxy['port']}"
     raw = f"{proxy['ip']}:{proxy['port']}"
 
@@ -236,9 +262,8 @@ def _store(proxy: Dict, latency: int):
     return stored
 
 
-# ─────────────────────────── الدورة الكاملة ───────────────────────────
+# ─────────────────────────── دورة كاملة ───────────────────────────
 def run_cycle() -> Dict:
-    """دورة كاملة متزامنة: جمع → فحص → تأكيد → حفظ."""
     global _RUNNING, _LAST_RUN, _LAST_STATS
     with _LOCK:
         if _RUNNING:
@@ -255,6 +280,7 @@ def run_cycle() -> Dict:
         total_batches = math.ceil(len(raw) / BATCH_SIZE)
         valid_count = 0
         stored_total = 0
+        quality_passed = 0
 
         for b in range(total_batches):
             batch = raw[b * BATCH_SIZE:(b + 1) * BATCH_SIZE]
@@ -271,6 +297,12 @@ def run_cycle() -> Dict:
                     if not conf or not conf.get("ok"):
                         continue
                     valid_count += 1
+
+                    # ✅ فحص جودة إضافي
+                    if QUALITY_CHECK and not _quality_check(res["proxy"]):
+                        continue
+                    quality_passed += 1
+
                     stored_total += _store(res["proxy"], conf["latency"])
 
             if b < total_batches - 1:
@@ -281,6 +313,7 @@ def run_cycle() -> Dict:
             "ok": True,
             "raw": len(raw),
             "valid": valid_count,
+            "quality": quality_passed,
             "stored": stored_total,
             "elapsed": round(time.time() - t_start, 1),
         }
@@ -294,8 +327,7 @@ def run_cycle() -> Dict:
 
 # ─────────────────────────── loop للبوت ───────────────────────────
 async def loop():
-    """يعمل في الخلفية طوال عمر البوت."""
-    await asyncio.sleep(60)  # انتظار إقلاع البوت
+    await asyncio.sleep(60)
     while True:
         try:
             result = await asyncio.to_thread(run_cycle)
@@ -311,7 +343,3 @@ def last_stats() -> Dict:
 
 def last_run() -> float:
     return _LAST_RUN
-
-
-# استيراد concurrent هنا لتجنب مشاكل الترتيب
-import concurrent.futures
