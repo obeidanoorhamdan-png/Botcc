@@ -11,11 +11,9 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DURATIONS = {"1d": 1, "3d": 3, "7d": 7, "14d": 14, "30d": 30,
              "90d": 90, "365d": 365, "LTD": 36500}
 
-# ─── الكوتا ───
 FREE_DAILY = int(os.getenv("FREE_DAILY", "1000"))
 PRO_DAILY = int(os.getenv("PRO_DAILY", "200000"))
 
-# ─── باقات البروكسي ───
 PROXY_PACKS = {
     "pack_50":  {"name": "50 بروكسي",  "count": 50,  "price": 5.0,  "days": 30},
     "pack_100": {"name": "100 بروكسي", "count": 100, "price": 9.0,  "days": 30},
@@ -23,7 +21,6 @@ PROXY_PACKS = {
     "pack_500": {"name": "500 بروكسي", "count": 500, "price": 30.0, "days": 30},
 }
 
-# ─── باقات الاشتراك ───
 SUBSCRIPTION_PLANS = {
     "1d":   {"name": "يومي",    "price": 2.0,   "days": 1},
     "3d":   {"name": "3 أيام",  "price": 5.0,   "days": 3},
@@ -44,7 +41,8 @@ CREATE TABLE IF NOT EXISTS users(
 );
 CREATE TABLE IF NOT EXISTS keys(
   code TEXT PRIMARY KEY, days INTEGER, label TEXT, plan TEXT DEFAULT 'pro',
-  max_devices INTEGER DEFAULT 1, created_by INTEGER,
+  max_devices INTEGER DEFAULT 1, slots INTEGER DEFAULT 1,
+  created_by INTEGER,
   created_at REAL, expires_at REAL, revoked INTEGER DEFAULT 0, note TEXT
 );
 CREATE TABLE IF NOT EXISTS devices(
@@ -85,6 +83,11 @@ def init():
     with LOCK:
         c = _con()
         c.executescript(SCHEMA)
+        # migration: إضافة slots إذا لم يوجد
+        try:
+            c.execute("ALTER TABLE keys ADD COLUMN slots INTEGER DEFAULT 1")
+        except sqlite3.OperationalError:
+            pass
         c.commit()
         c.close()
 
@@ -186,21 +189,23 @@ def _rand(n=6):
     return "".join(secrets.choice(ALPHABET) for _ in range(n))
 
 
-def new_keys(label, count, admin_id, devices=None):
+def new_keys(label, count, admin_id, devices=None, slots=None):
     days = DURATIONS.get(label)
     if days is None:
         return []
     if devices is None:
-        devices = 5 if days >= 36500 else (3 if days >= 30 else 2)
+        devices = 1
+    if slots is None:
+        slots = 1
     out = []
     with LOCK:
         for _ in range(count):
-            code = f"OBEIDA-{_rand()}-{label}"
+            code = f"VeNoM-{_rand(19)}"
             while q1("SELECT 1 FROM keys WHERE code=?", (code,)):
-                code = f"OBEIDA-{_rand()}-{label}"
-            q("""INSERT INTO keys(code,days,label,plan,max_devices,created_by,created_at,expires_at)
-                 VALUES(?,?,?,?,?,?,?,?)""",
-              (code, days, label, "pro", devices, admin_id, time.time(),
+                code = f"VeNoM-{_rand(19)}"
+            q("""INSERT INTO keys(code,days,label,plan,max_devices,slots,created_by,created_at,expires_at)
+                 VALUES(?,?,?,?,?,?,?,?,?)""",
+              (code, days, label, "pro", devices, slots, admin_id, time.time(),
                time.time() + days * 86400))
             out.append(code)
     return out
@@ -250,27 +255,30 @@ def redeem(tg_id, code):
         return False, "⌛️ المفتاح منتهي."
 
     key_code = k["code"]
+    max_devices = k.get("max_devices") or 1
+    slots = k.get("slots") or 1
+
     devs = q("SELECT * FROM devices WHERE key=?", (key_code,))
     ids = [d["tg_id"] for d in devs]
 
     if tg_id in ids:
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
-          (key_code, k["max_devices"], tg_id))
+          (key_code, max_devices, tg_id))
         return True, (f"✅ <b>المفتاح مفعّل بالفعل</b>\n"
                       f"🔑 <code>{key_code}</code>")
 
-    if len(devs) >= k["max_devices"]:
-        return False, f"🔒 المفتاح مستهلك ({len(devs)}/{k['max_devices']} جهاز)."
+    if len(devs) >= slots:
+        return False, f"🔒 المفتاح مستهلك ({len(devs)}/{slots} مستخدم)."
 
     with LOCK:
         q("INSERT OR REPLACE INTO devices(key,tg_id,label,added_at) VALUES(?,?,?,?)",
           (key_code, tg_id, str(tg_id), time.time()))
         q("UPDATE users SET key=?, plan='pro', max_devices=? WHERE tg_id=?",
-          (key_code, k["max_devices"], tg_id))
+          (key_code, max_devices, tg_id))
 
     return True, (f"✅ <b>تم التفعيل</b>\n"
                   f"🔑 <code>{key_code}</code>\n"
-                  f"📦 {k['label']} · {len(devs) + 1}/{k['max_devices']} جهاز")
+                  f"📦 {k['label']} · {len(devs) + 1}/{slots} مستخدم · {max_devices} جهاز")
 
 
 def reset_devices(code):
@@ -350,26 +358,19 @@ def all_proxies():
 
 # ---------------- purchases ----------------
 def add_purchase(tg_id, item_type, item_id, amount):
-    """يضيف عملية شراء جديدة.
-    item_type: 'subscription' أو 'proxy_pack'
-    item_id: '30d' أو 'pack_100' إلخ
-    """
     q("""INSERT INTO purchases(tg_id, item_type, item_id, amount, status, created_at)
          VALUES(?,?,?,?,?,?)""",
       (tg_id, item_type, item_id, float(amount or 0), "pending", time.time()))
 
 
 def list_purchases(tg_id, limit=20):
-    """يرجع آخر عمليات الشراء للمستخدم."""
     return q("SELECT * FROM purchases WHERE tg_id=? ORDER BY created_at DESC LIMIT ?",
              (tg_id, limit))
 
 
 def all_purchases(limit=100):
-    """يرجع كل عمليات الشراء (للأدمن)."""
     return q("SELECT * FROM purchases ORDER BY created_at DESC LIMIT ?", (limit,))
 
 
 def mark_purchase_paid(purchase_id):
-    """يعلّم العملية كمدفوعة (للأدمن)."""
     q("UPDATE purchases SET status='paid' WHERE id=?", (purchase_id,))
