@@ -1,10 +1,10 @@
-"""بوت فحص البطاقات — Shopify + بوابات + إدارة متاجر."""
+"""بوت فحص Shopify — بوابة واحدة + إدارة متاجر."""
 import asyncio
 import html
 import io
 import logging
 import os
-import signal
+import random
 import threading
 import time
 
@@ -16,16 +16,15 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from werkzeug.serving import make_server
 
 import admin_panel as ADM
-import afscv_engine as AF
-import bin_lookup
-import braintree_engine as BE
 import db as DB
-import paypal_direct as PPD
-import paypal_engine as PPE
-import px as PX
 import scraper as SCRAPER
 import shops_admin as SADM
 from engine import CREDIT, SUCCESS, ShopifyChecker, mask, parse_card
+
+try:
+    import bin_lookup
+except ImportError:
+    bin_lookup = None
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s | %(levelname)s | %(message)s")
@@ -39,7 +38,6 @@ CONC = int(os.getenv("MAX_CONCURRENT", "20"))
 COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))
 COOL_PRO = int(os.getenv("COOLDOWN_PRO", "0"))
 MAX_CARDS = int(os.getenv("MAX_CARDS", "50"))
-MAX_PROXIES = int(os.getenv("MAX_PROXIES", "200"))
 BULK_TIMEOUT = int(os.getenv("BULK_TIMEOUT", "600"))
 SINGLE_TIMEOUT = int(os.getenv("SINGLE_TIMEOUT", "90"))
 PROXY_TRIES = int(os.getenv("PROXY_TRIES", "3"))
@@ -48,10 +46,9 @@ STARTED = time.time()
 SEM = asyncio.Semaphore(CONC)
 STATE, LAST, BUSY = {}, {}, set()
 CHECKER = ShopifyChecker()
-BRAINTREE = BE.BraintreeChecker()
-PAYPAL = PPE.PayPalChecker()
-PAYPAL_DIRECT = PPD.PayPalDirect()
-AFSCV = AF.AfscvChecker()
+
+UNKNOWN_BIN = {"bank": "—", "brand": "—", "type": "—",
+               "country": "—", "country_flag": ""}
 
 app = Flask(__name__)
 
@@ -61,10 +58,10 @@ app = Flask(__name__)
 def health():
     return jsonify(status="ok", credit=CREDIT,
                    uptime=round(time.time() - STARTED),
+                   db=DB.ping(),
                    shops=DB.count_shops("approved"),
                    pending=DB.count_shops("pending"),
-                   busy=len(BUSY),
-                   scraper=SCRAPER.last_stats())
+                   busy=len(BUSY))
 
 
 threading.Thread(
@@ -105,6 +102,18 @@ def progress_bar(done, total, width=20):
     return "▓" * f + "░" * (width - f)
 
 
+async def bin_info_of(prefix):
+    if bin_lookup is None:
+        return dict(UNKNOWN_BIN)
+    try:
+        d = await bin_lookup.lookup(prefix)
+        out = dict(UNKNOWN_BIN)
+        out.update({k: v for k, v in (d or {}).items() if v})
+        return out
+    except Exception:
+        return dict(UNKNOWN_BIN)
+
+
 # ---------------- UI ----------------
 def kb_main(uid=None):
     b = [[InlineKeyboardButton("👤 حسابي", callback_data="me"),
@@ -127,17 +136,12 @@ def kb_back():
 
 
 WELCOME = (
-    "<b>🤖 بوت فحص البطاقات</b>\n"
+    "<b>🤖 بوت فحص Shopify</b>\n"
     f"<i>{CREDIT}</i>\n\n"
     "<b>📖 الأوامر:</b>\n"
-    "🔎 <code>/sh card</code> — Shopify (متجر عشوائي)\n"
+    "🔎 <code>/sh card</code> — متجر عشوائي\n"
     "🔎 <code>/sh site.com card</code> — متجر محدد\n"
-    "📄 <code>/msh</code> · <code>.msh site.com</code> — Shopify ملف\n"
-    "💳 <code>/st card</code> — Braintree\n"
-    "💰 <code>/pp card</code> — PayPal\n"
-    "💎 <code>/ppd card</code> — PayPal Direct\n"
-    "🎯 <code>/af card</code> — afscv\n"
-    "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
+    "📄 <code>/msh</code> · <code>.msh site.com</code> — ملف\n"
     "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
     "👤 <code>/me</code> — حسابي"
 )
@@ -177,7 +181,7 @@ def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
     )
 
 
-# ---------------- gate / limits ----------------
+# ---------------- gate ----------------
 def cool(uid, plan="free"):
     cd = COOL_PRO if plan == "pro" else COOL_FREE
     if cd <= 0:
@@ -217,27 +221,38 @@ def is_proxy_error(r):
                                 "timeout", "مهلة", "aborted"))
 
 
-async def run_with_fallback(check_fn, u, card):
-    use_proxy = DB.get_bool_setting("proxy_enabled", False)
-    rows = DB.proxies_of(u["tg_id"]) if use_proxy else []
+def pick_proxy(rows, used):
+    avail = [r for r in rows if r["id"] not in used]
+    if not avail:
+        return None
+    r = min(avail, key=lambda x: ((x.get("fails") or 0), (x.get("latency") or 0)))
+    used.add(r["id"])
+    return r
+
+
+async def run_with_fallback(site, p, card, u, mode="charge"):
+    rows = DB.proxies_of(u["tg_id"]) if DB.get_bool_setting("proxy_enabled", False) else []
+    used = set()
     async with SEM:
-        if rows:
-            for _ in range(min(PROXY_TRIES, len(rows))):
-                px = PX.POOL.next(u["tg_id"], rows)
-                if not px:
-                    continue
-                try:
-                    r = await asyncio.wait_for(check_fn(proxy=px["url"]),
-                                               timeout=SINGLE_TIMEOUT)
-                except asyncio.TimeoutError:
-                    r = {"status": "ERROR", "message": "مهلة", "card": card}
-                except Exception as e:
-                    r = {"status": "ERROR", "message": type(e).__name__, "card": card}
-                DB.report_proxy(px["id"], not is_proxy_error(r))
-                if not is_proxy_error(r):
-                    return r, True
+        for _ in range(min(PROXY_TRIES, len(rows))):
+            px = pick_proxy(rows, used)
+            if not px:
+                break
+            try:
+                r = await asyncio.wait_for(
+                    CHECKER.check(site, *p, mode=mode, proxy=px["url"], log=log.info),
+                    timeout=SINGLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                r = {"status": "ERROR", "message": "مهلة", "card": card}
+            except Exception as e:
+                r = {"status": "ERROR", "message": type(e).__name__, "card": card}
+            DB.report_proxy(px["id"], not is_proxy_error(r))
+            if not is_proxy_error(r):
+                return r, True
         try:
-            r = await asyncio.wait_for(check_fn(proxy=None), timeout=SINGLE_TIMEOUT)
+            r = await asyncio.wait_for(
+                CHECKER.check(site, *p, mode=mode, proxy=None, log=log.info),
+                timeout=SINGLE_TIMEOUT)
         except asyncio.TimeoutError:
             r = {"status": "ERROR", "message": "مهلة", "card": card}
         except Exception as e:
@@ -245,29 +260,8 @@ async def run_with_fallback(check_fn, u, card):
         return r, False
 
 
-# ---------------- gates ----------------
-def _p_be(raw):
-    d = BE.parse_card(raw)
-    return (d["cc"], d["mm"], d["yy"], d["cvv"]) if d else None
-
-
-def _p_pp(raw):
-    d = PPE.parse_card(raw)
-    return (d["cc"], d["mm"], d["yy"], d["cvv"]) if d else None
-
-
-def _p_ppd(raw):
-    d = PPD.parse_card(raw)
-    return (d["cc"], d["mm"], d["yy"], d["cvv"]) if d else None
-
-
-def _p_af(raw):
-    d = AF.parse_card(raw)
-    return (d["cc"], d["mm"], d["yy"], d["cvv"]) if d else None
-
-
-def _shopify_site(site):
-    if site.lower() in ("shopify", "shop", "random"):
+def resolve_site(site):
+    if not site or site.lower() in ("shopify", "shop", "random"):
         shop = DB.get_random_shop()
         if not shop:
             return None
@@ -276,89 +270,44 @@ def _shopify_site(site):
     return site
 
 
-GATES = {
-    "shopify": {
-        "name": "Shopify", "emoji": "🔎", "needs_site": True,
-        "parse": lambda raw: parse_card(normalize_card(raw)),
-        "card": lambda p: "|".join(p),
-        "call": lambda p, site, mode, proxy: CHECKER.check(
-            site, *p, mode=mode, proxy=proxy, log=log.info),
-        "gate": lambda r: f"Shopify Payments [{r.get('price') or 'N/A'}]",
-    },
-    "braintree": {
-        "name": "Braintree", "emoji": "💳",
-        "parse": _p_be, "card": lambda p: "|".join(p),
-        "call": lambda p, site, mode, proxy: BRAINTREE.check(
-            p[0], p[1], p[2], p[3], proxy=proxy, log=log.info),
-        "gate": lambda r: "Braintree $1",
-    },
-    "paypal": {
-        "name": "PayPal", "emoji": "💰",
-        "parse": _p_pp, "card": lambda p: "|".join(p),
-        "call": lambda p, site, mode, proxy: PAYPAL.check(
-            p[0], p[1], p[2], p[3], proxy=proxy, log=log.info),
-        "gate": lambda r: getattr(PPE, "GATE_NAME", "PayPal"),
-    },
-    "ppd": {
-        "name": "PayPal Direct", "emoji": "💎",
-        "parse": _p_ppd, "card": lambda p: "|".join(p),
-        "call": lambda p, site, mode, proxy: PAYPAL_DIRECT.check(
-            p[0], p[1], p[2], p[3], proxy=proxy, log=log.info),
-        "gate": lambda r: "PayPal Direct",
-    },
-    "afscv": {
-        "name": "afscv", "emoji": "🎯",
-        "parse": _p_af, "card": lambda p: "|".join(p),
-        "call": lambda p, site, mode, proxy: AFSCV.check(
-            p[0], p[1], p[2], p[3], proxy=proxy, log=log.info),
-        "gate": lambda r: getattr(AF, "GATE_NAME", "afscv"),
-    },
-}
-
-
 # ---------------- single ----------------
-async def run_single(update, u, key, raw, site=None, mode="charge"):
-    g = GATES[key]
+async def run_single(update, u, raw, site=None):
     if not await gate(update, u, 1):
         return
-    p = g["parse"](raw)
+    p = parse_card(normalize_card(raw))
     if not p:
         return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
-    card = g["card"](p)
-    if g.get("needs_site"):
-        site = _shopify_site(site or "shopify")
-        if not site:
-            return await update.message.reply_text(
-                "❌ لا يوجد متجر معتمد. أضف متاجر واعتمدها أولاً.")
+    card = "|".join(p)
+    site = resolve_site(site)
+    if not site:
+        return await update.message.reply_text(
+            "❌ لا يوجد متجر معتمد. أضف متاجر واعتمدها أولاً.")
     BUSY.add(u["tg_id"])
     try:
-        bin_info = await bin_lookup.lookup(p[0][:6])
+        info = await bin_info_of(p[0][:6])
         m = await update.message.reply_text(
             f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
             f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
             f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
-        async def cf(proxy=None):
-            return await g["call"](p, site, mode, proxy)
-
-        r, proxy_ok = await run_with_fallback(cf, u, card)
+        r, proxy_ok = await run_with_fallback(site, p, card, u)
         DB.add_usage(u["tg_id"], 1)
-        txt = format_card_result(card, r, bin_info, get_user_name(u), proxy_ok, g["gate"](r))
+        txt = format_card_result(card, r, info, get_user_name(u), proxy_ok,
+                                 f"Shopify Payments [{r.get('price') or 'N/A'}]")
         txt += f"\n\n{quota_line(DB.get_user(u['tg_id']))}"
         await m.edit_text(txt, parse_mode=ParseMode.HTML,
-                          reply_markup=kb_main(u["tg_id"]), disable_web_page_preview=True)
+                          reply_markup=kb_main(u["tg_id"]),
+                          disable_web_page_preview=True)
     finally:
         BUSY.discard(u["tg_id"])
 
 
 # ---------------- bulk ----------------
-async def run_bulk(update, u, key, raw, site=None, mode="charge"):
-    g = GATES[key]
+async def run_bulk(update, u, raw, site=None):
     lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
     cards, seen, bad = [], set(), 0
     for l in lines:
-        p = g["parse"](l)
+        p = parse_card(normalize_card(l))
         if not p:
             bad += 1
             continue
@@ -384,25 +333,19 @@ async def run_bulk(update, u, key, raw, site=None, mode="charge"):
     BUSY.add(tg)
     total = len(cards)
     msg = await update.message.reply_text(
-        f"{g['emoji']} <b>{g['name']} — {total} بطاقة</b>\n"
+        f"🔎 <b>Shopify — {total} بطاقة</b>\n"
         f"{progress_bar(0, total)} 0%\n⏱ بانتظار أول نتيجة...{note}",
         parse_mode=ParseMode.HTML)
 
     res, done, last, t0 = [], 0, 0.0, time.time()
 
     async def one(p):
-        card = g["card"](p)
-        actual = site
-        if g.get("needs_site"):
-            actual = _shopify_site(site or "shopify")
-            if not actual:
-                return {"status": "ERROR", "message": "لا متجر", "card": card}
-
-        async def cf(proxy=None):
-            return await g["call"](p, actual, mode, proxy)
-
+        card = "|".join(p)
+        target = resolve_site(site)
+        if not target:
+            return {"status": "ERROR", "message": "لا متجر", "card": card}
         try:
-            r, _ = await run_with_fallback(cf, u, card)
+            r, _ = await run_with_fallback(target, p, card, u)
             return r
         except Exception as e:
             return {"status": "ERROR", "message": type(e).__name__, "card": card}
@@ -424,7 +367,7 @@ async def run_bulk(update, u, key, raw, site=None, mode="charge"):
                 el = now - t0
                 sp = done / el if el > 0 else 0
                 eta = int((total - done) / sp) if sp > 0 else 0
-                board = (f"{g['emoji']} <b>{g['name']}</b> — {done}/{total}\n"
+                board = (f"🔎 <b>Shopify</b> — {done}/{total}\n"
                          f"{progress_bar(done, total)} {pct}%\n"
                          f"✅ {c.get('CHARGED', 0)} · ⚡ {c.get('APPROVED', 0) + c.get('LIVE', 0)}\n"
                          f"🔐 {c.get('3DS', 0)} · ❌ {c.get('DECLINED', 0)} · 🛠 {c.get('ERROR', 0)}\n"
@@ -445,7 +388,7 @@ async def run_bulk(update, u, key, raw, site=None, mode="charge"):
     c = {}
     for x in res:
         c[x["status"]] = c.get(x["status"], 0) + 1
-    summary = f"<b>{g['emoji']} {g['name']} — خلاصة</b> — {total}\n" + " · ".join(
+    summary = f"<b>🔎 Shopify — خلاصة</b> — {total}\n" + " · ".join(
         f"{ICONS.get(k, '❔')} {k}: <b>{v}</b>" for k, v in sorted(c.items()))
     if bad:
         summary += f"\nسطور خربانة: {bad}"
@@ -458,8 +401,8 @@ async def run_bulk(update, u, key, raw, site=None, mode="charge"):
             for r in hits)
         await update.message.reply_document(
             document=io.BytesIO(body.encode()),
-            filename=f"{key}_hits_{stamp}.txt",
-            caption=f"✅ {len(hits)} صابة {g['name']} — {CREDIT}")
+            filename=f"shopify_hits_{stamp}.txt",
+            caption=f"✅ {len(hits)} صابة — {CREDIT}")
 
 
 # ---------------- commands ----------------
@@ -508,7 +451,7 @@ async def redeem_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def ping(update: Update, _):
-    await update.message.reply_text(f"🏓 {round(time.time() - STARTED)}s")
+    await update.message.reply_text(f"🏓 {round(time.time() - STARTED)}s · db={DB.ping()}")
 
 
 async def cancel(update: Update, _):
@@ -522,9 +465,9 @@ async def sh_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if len(a) == 1:
-        return await run_single(update, u, "shopify", a[0], "shopify")
+        return await run_single(update, u, a[0], "shopify")
     if len(a) >= 2:
-        return await run_single(update, u, "shopify", a[1], a[0])
+        return await run_single(update, u, a[1], a[0])
     await update.message.reply_text(
         "📖 <code>/sh CARD</code> — متجر عشوائي\n"
         "📖 <code>/sh site.com CARD</code> — متجر محدد\n"
@@ -541,53 +484,6 @@ async def msh_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
 
 
-async def _single(update, ctx, key, step, hint):
-    u = DB.sync_user(update.effective_user)
-    if ctx.args:
-        return await run_single(update, u, key, ctx.args[0])
-    STATE[u["tg_id"]] = {"step": step}
-    await update.message.reply_text(f"{hint}\n<code>5143...|04|30|340</code>",
-                                    parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
-
-
-async def _bulk(update, ctx, step):
-    u = DB.sync_user(update.effective_user)
-    STATE[u["tg_id"]] = {"step": step}
-    await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
-
-
-async def st_cmd(update, ctx):
-    await _single(update, ctx, "braintree", "braintree_card", "💳 أرسل البطاقة")
-
-
-async def mst_cmd(update, ctx):
-    await _bulk(update, ctx, "braintree_file")
-
-
-async def pp_cmd(update, ctx):
-    await _single(update, ctx, "paypal", "paypal_card", "💰 أرسل البطاقة")
-
-
-async def mpp_cmd(update, ctx):
-    await _bulk(update, ctx, "paypal_file")
-
-
-async def ppd_cmd(update, ctx):
-    await _single(update, ctx, "ppd", "ppd_card", "💎 أرسل البطاقة")
-
-
-async def mppd_cmd(update, ctx):
-    await _bulk(update, ctx, "ppd_file")
-
-
-async def af_cmd(update, ctx):
-    await _single(update, ctx, "afscv", "afscv_card", "🎯 أرسل البطاقة")
-
-
-async def maf_cmd(update, ctx):
-    await _bulk(update, ctx, "afscv_file")
-
-
 async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     t = (update.message.text or "").strip()
     if not t.startswith("."):
@@ -595,9 +491,7 @@ async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     parts = t[1:].split(None, 1)
     cmd = parts[0].lower()
     ctx.args = parts[1].split() if len(parts) > 1 else []
-    fn = {"sh": sh_cmd, "msh": msh_cmd, "st": st_cmd, "mst": mst_cmd,
-          "pp": pp_cmd, "mpp": mpp_cmd, "ppd": ppd_cmd, "mppd": mppd_cmd,
-          "af": af_cmd, "maf": maf_cmd}.get(cmd)
+    fn = {"sh": sh_cmd, "msh": msh_cmd}.get(cmd)
     if fn:
         await fn(update, ctx)
 
@@ -797,12 +691,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         st["step"] = "shopify_file"
         return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
 
-    singles = {"braintree_card": "braintree", "paypal_card": "paypal",
-               "ppd_card": "ppd", "afscv_card": "afscv"}
-    if step in singles:
-        STATE.pop(tg, None)
-        return await run_single(update, u, singles[step], t.splitlines()[0])
-
 
 async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = DB.sync_user(update.effective_user)
@@ -823,18 +711,11 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await SADM.process_urls(update, ctx, urls, tg)
 
     st = STATE.get(tg)
-    if not st:
+    if not st or st["step"] != "shopify_file":
         return
-
-    step = st["step"]
     site = st.get("site")
     STATE.pop(tg, None)
-    files = {"braintree_file": "braintree", "paypal_file": "paypal",
-             "ppd_file": "ppd", "afscv_file": "afscv"}
-    if step == "shopify_file":
-        return await run_bulk(update, u, "shopify", raw, site or "shopify")
-    if step in files:
-        return await run_bulk(update, u, files[step], raw)
+    return await run_bulk(update, u, raw, site or "shopify")
 
 
 async def on_err(update, ctx):
@@ -857,13 +738,9 @@ def main():
 
     a = Application.builder().token(TOKEN).post_init(_post_init).build()
     for name, fn in [
-        ("start", start), ("sh", sh_cmd), ("chk", sh_cmd), ("msh", msh_cmd),
-        ("mchk", msh_cmd),
-        ("st", st_cmd), ("mst", mst_cmd), ("pp", pp_cmd), ("mpp", mpp_cmd),
-        ("ppd", ppd_cmd), ("mppd", mppd_cmd), ("af", af_cmd), ("maf", maf_cmd),
+        ("start", start), ("sh", sh_cmd), ("msh", msh_cmd),
         ("redeem", redeem_cmd), ("me", me_cmd), ("ping", ping), ("cancel", cancel),
-        ("admin", admin), ("panel", admin), ("stats", stats_cmd),
-        ("addshop", addshop),
+        ("admin", admin), ("panel", admin), ("stats", stats_cmd), ("addshop", addshop),
         ("genkey", genkey), ("keys", keys_cmd), ("revoke", revoke),
         ("resetdev", resetdev), ("broadcast", broadcast),
         ("broadcast_pro", broadcast_pro), ("broadcast_free", broadcast_free),
