@@ -1,4 +1,4 @@
-"""بوت فحص البطاقات — نسخة نهائية كاملة + كل البوابات."""
+"""بوت فحص البطاقات — نسخة نهائية + إدارة متاجر Shopify."""
 import asyncio
 import html
 import io
@@ -23,6 +23,7 @@ import paypal_direct as PPD
 import paypal_engine as PPE
 import px as PX
 import scraper as SCRAPER
+import shop_checker as SC
 import store_finder as SF
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
@@ -65,7 +66,8 @@ def health():
     return jsonify(status="ok", credit=CREDIT,
                    uptime=round(time.time() - STARTED),
                    scraper=s, last_run=SCRAPER.last_run(),
-                   store_finder=sf_status)
+                   store_finder=sf_status,
+                   shops_approved=DB.count_shops("approved"))
 
 
 threading.Thread(
@@ -125,12 +127,13 @@ WELCOME = (
     "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
     "<b>📖 الأوامر:</b>\n"
-    "🔎 <code>/chk site.com card</code> — Shopify\n"
+    "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
     "💳 <code>/st card</code> — Braintree\n"
-    "💰 <code>/pp card</code> — PayPal (isbha)\n"
+    "💰 <code>/pp card</code> — PayPal\n"
     "💎 <code>/ppd card</code> — PayPal Direct\n"
     "🎯 <code>/af card</code> — afscv\n"
-    "📄 <code>/mchk</code> · <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
+    "📄 <code>/mchk shopify</code> — Shopify ملف\n"
+    "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
     "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
     "👤 <code>/me</code> — حسابي\n\n"
     "💡 البوت يستخدم بروكسياته تلقائياً"
@@ -149,19 +152,14 @@ def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
     raw = (r.get("message") or "-")[:80]
     status = r.get("status", "ERROR")
     status_map = {
-        "CHARGED": "✅ Charged",
-        "APPROVED": "✅ Live",
-        "LIVE": "✅ Live",
-        "3DS": "🔐 3DS",
-        "DECLINED": "❌ Declined",
-        "ERROR": "🛠 Error",
+        "CHARGED": "✅ Charged", "APPROVED": "✅ Live", "LIVE": "✅ Live",
+        "3DS": "🔐 3DS", "DECLINED": "❌ Declined", "ERROR": "🛠 Error",
     }
     status_text = status_map.get(status, f"❔ {status}")
     proxy_icon = "🟢" if proxy_ok else "🔴"
     proxy_label = "Live" if proxy_ok else "Direct"
     flag = bin_info.get("country_flag") or ""
 
-    # ✅ عرض البطاقة كاملة (cc|mm|yy|cvv)
     return (
         f"💳 <b>Card :</b> <code>{html.escape(card)}</code>\n"
         f"⸺⸺⸺⸺⸺\n"
@@ -235,16 +233,13 @@ async def buy_proxy_text():
 async def help_text():
     return (
         "<b>📖 الأوامر</b>\n\n"
-        "🔎 <code>/chk site.com card</code> — Shopify\n"
+        "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
         "💳 <code>/st card</code> — Braintree\n"
-        "💰 <code>/pp card</code> — PayPal (isbha)\n"
+        "💰 <code>/pp card</code> — PayPal\n"
         "💎 <code>/ppd card</code> — PayPal Direct\n"
         "🎯 <code>/af card</code> — afscv\n"
-        "📄 <code>/mchk site.com</code> — Shopify ملف\n"
-        "🗂 <code>/mst</code> — Braintree ملف\n"
-        "💳 <code>/mpp</code> — PayPal ملف\n"
-        "💎 <code>/mppd</code> — PayPal Direct ملف\n"
-        "🎯 <code>/maf</code> — afscv ملف\n"
+        "📄 <code>/mchk shopify</code> — Shopify ملف\n"
+        "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
         "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
         "👤 <code>/me</code> — حسابي"
     )
@@ -294,7 +289,115 @@ async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
-# ---------------- صابات ----------------
+# ---------------- shops admin ----------------
+async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addshop <url> — يضيف متجر ويفحصه."""
+    if not is_admin(update.effective_user.id):
+        return
+    if not ctx.args:
+        return await update.message.reply_text(
+            "📖 <code>/addshop site.myshopify.com</code>",
+            parse_mode=ParseMode.HTML)
+    url = ctx.args[0].strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    m = await update.message.reply_text(
+        f"🔍 <b>فحص المتجر...</b>\n<code>{html.escape(url)}</code>",
+        parse_mode=ParseMode.HTML)
+
+    shop = DB.add_shop(url, update.effective_user.id)
+    result = await SC.check_shop(url)
+    DB.update_shop_check(
+        shop["id"], result["ok"],
+        result["product_count"], result["has_direct_payment"],
+        result["price_min"], result["price_max"], result["currency"],
+        result["sample_product"], result["reason"])
+
+    if result["ok"]:
+        txt = (
+            f"✅ <b>متجر صالح!</b>\n\n"
+            f"🌐 <code>{html.escape(url)}</code>\n"
+            f"📦 المنتجات: {result['product_count']}\n"
+            f"💳 دفع مباشر: {'✅' if result['has_direct_payment'] else '❌'}\n"
+            f"💰 السعر: ${result['price_min']:.0f}-${result['price_max']:.0f} {result['currency']}\n"
+            f"📝 {html.escape(result['sample_product'])}\n\n"
+            f"هل تريد حفظه؟"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ حفظ", callback_data=f"shop_save:{shop['id']}"),
+             InlineKeyboardButton("❌ تخطي", callback_data=f"shop_del:{shop['id']}")],
+        ])
+    else:
+        txt = (
+            f"❌ <b>متجر غير صالح</b>\n\n"
+            f"🌐 <code>{html.escape(url)}</code>\n"
+            f"📝 السبب: {html.escape(result['reason'])}"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 حذف", callback_data=f"shop_del:{shop['id']}")],
+        ])
+
+    await m.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def shops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/shops — قائمة المتاجر."""
+    if not is_admin(update.effective_user.id):
+        return
+    approved = DB.count_shops("approved")
+    pending = DB.count_shops("pending")
+    rejected = DB.count_shops("rejected")
+    txt = (
+        f"🏪 <b>المتاجر</b>\n\n"
+        f"✅ معتمدة: <b>{approved}</b>\n"
+        f"⏳ معلقة: <b>{pending}</b>\n"
+        f"❌ مرفوضة: <b>{rejected}</b>\n"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 معتمدة", callback_data="shops_list:approved"),
+         InlineKeyboardButton("⏳ معلقة", callback_data="shops_list:pending")],
+        [InlineKeyboardButton("❌ مرفوضة", callback_data="shops_list:rejected")],
+        [InlineKeyboardButton("🔄 فحص الكل", callback_data="shops_recheck")],
+    ])
+    await update.message.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def recheck_shops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    shops = DB.list_shops(limit=1000)
+    if not shops:
+        return await update.message.reply_text("لا متاجر.")
+    m = await update.message.reply_text(f"🔄 فحص {len(shops)} متجر...")
+    ok_count = 0
+    for s in shops:
+        result = await SC.check_shop(s["url"])
+        DB.update_shop_check(
+            s["id"], result["ok"], result["product_count"],
+            result["has_direct_payment"], result["price_min"],
+            result["price_max"], result["currency"],
+            result["sample_product"], result["reason"])
+        if result["ok"]:
+            ok_count += 1
+    await m.edit_text(
+        f"✅ تم الفحص\n\n📊 صالح: {ok_count}/{len(shops)}",
+        parse_mode=ParseMode.HTML)
+
+
+async def proxy_toggle_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    current = DB.get_bool_setting("proxy_enabled", False)
+    DB.set_bool_setting("proxy_enabled", not current)
+    new_state = not current
+    icon = "✅ مفعّل" if new_state else "❌ معطّل"
+    await update.message.reply_text(
+        f"🔧 <b>البروكسي للفحص:</b> {icon}",
+        parse_mode=ParseMode.HTML)
+
+
+# ---------------- رسائل ----------------
 def _hide_proxy(p):
     if not p:
         return "direct"
@@ -306,14 +409,11 @@ def _hide_proxy(p):
 
 
 async def push_hit(bot, user_tg, r):
-    """لا نرسل push_hit — الرسالة تُعرض في m.edit_text فقط."""
     return
 
 
-# ---------------- check helpers ----------------
 ICONS = {"CHARGED": "✅", "APPROVED": "⚡", "LIVE": "⚡", "3DS": "🔐",
          "DECLINED": "❌", "UNKNOWN": "⚠️", "ERROR": "🛠"}
-
 PROXY_ERRORS = ("proxy", "connection", "disconnected", "aborted", "tunnel",
                 "remote end", "timeout", "مهلة")
 
@@ -372,7 +472,8 @@ def get_user_name(u):
 
 
 async def run_check_with_fallback(check_fn, u, card):
-    rows = DB.proxies_of(u["tg_id"])
+    use_proxy = DB.get_bool_setting("proxy_enabled", False)
+    rows = DB.proxies_of(u["tg_id"]) if use_proxy else []
     last_r = None
     if rows:
         tries = min(PROXY_TRIES, len(rows))
@@ -415,10 +516,21 @@ async def run_single_shopify(update, u, site, card, mode):
         p = parse_card(normalize_card(card))
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
+
+        # ✅ متجر عشوائي
+        if site.lower() in ("shopify", "shop", "random"):
+            shop = DB.get_random_shop()
+            if not shop:
+                return await update.message.reply_text("❌ لا يوجد متجر متاح حالياً.")
+            site = shop["url"]
+            DB.mark_shop_used(shop["id"])
+
         bin_info = await bin_lookup.lookup(p[0][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
-            f"🔄 فحص Shopify {html.escape(card)}...",
+            f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
+            f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
+            f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
 
         async def check_fn(proxy=None):
@@ -427,6 +539,7 @@ async def run_single_shopify(update, u, site, card, mode):
 
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
+        # ✅ لا نعرض site
         gate_name = f"Shopify Payments [{r.get('price') or 'N/A'}]"
         txt = format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name)
         txt += f"\n\n{quota_line(DB.get_user(u['tg_id']))}"
@@ -475,8 +588,18 @@ async def run_bulk_shopify(update, u, site, raw, mode):
         if not p:
             return {"status": "ERROR", "message": "صيغة غير صالحة",
                     "card": c, "elapsed": 0, "proxy": "-"}
+        # متجر عشوائي لكل بطاقة
+        if site.lower() in ("shopify", "shop", "random"):
+            shop = DB.get_random_shop()
+            if not shop:
+                return {"status": "ERROR", "message": "لا متجر", "card": c,
+                        "elapsed": 0, "proxy": "-"}
+            actual_site = shop["url"]
+            DB.mark_shop_used(shop["id"])
+        else:
+            actual_site = site
         async def check_fn(proxy=None):
-            return await CHECKER.check(site, *p, mode=mode,
+            return await CHECKER.check(actual_site, *p, mode=mode,
                                        proxy=proxy, log=log.info)
         try:
             r, _ = await run_check_with_fallback(check_fn, u, c)
@@ -549,13 +672,13 @@ async def run_single_braintree(update, u, card):
         bin_info = await bin_lookup.lookup(p["cc"][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
-            f"💳 فحص Braintree {html.escape(card)}...",
+            f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
+            f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
+            f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
         async def check_fn(proxy=None):
             return await BRAINTREE.check(p["cc"], p["mm"], p["yy"], p["cvv"],
                                          proxy=proxy, log=log.info)
-
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
         txt = format_card_result(card, r, bin_info, user_name, proxy_ok, "Braintree $1")
@@ -665,7 +788,7 @@ async def run_bulk_braintree(update, u, raw):
             caption=f"✅ {len(hits)} صابة Braintree — {CREDIT}")
 
 
-# ---------------- PayPal (isbha) ----------------
+# ---------------- PayPal ----------------
 async def run_single_paypal(update, u, card):
     if not await gate(update, u, 1):
         return
@@ -677,17 +800,16 @@ async def run_single_paypal(update, u, card):
         bin_info = await bin_lookup.lookup(p["cc"][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
-            f"💰 فحص PayPal {html.escape(card)}...",
+            f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
+            f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
+            f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
         async def check_fn(proxy=None):
             return await PAYPAL.check(p["cc"], p["mm"], p["yy"], p["cvv"],
                                       proxy=proxy, log=log.info)
-
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
-        txt = format_card_result(card, r, bin_info, user_name, proxy_ok,
-                                 PPE.GATE_NAME)
+        txt = format_card_result(card, r, bin_info, user_name, proxy_ok, PPE.GATE_NAME)
         txt += f"\n\n{quota_line(DB.get_user(u['tg_id']))}"
         await m.edit_text(txt, parse_mode=ParseMode.HTML,
                           reply_markup=kb_main(u["tg_id"]),
@@ -806,13 +928,13 @@ async def run_single_paypal_direct(update, u, card):
         bin_info = await bin_lookup.lookup(p["cc"][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
-            f"💎 فحص PayPal Direct {html.escape(card)}...",
+            f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
+            f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
+            f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
         async def check_fn(proxy=None):
             return await PAYPAL_DIRECT.check(p["cc"], p["mm"], p["yy"], p["cvv"],
                                              proxy=proxy, log=log.info)
-
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
         txt = format_card_result(card, r, bin_info, user_name, proxy_ok, "PayPal Direct")
@@ -922,7 +1044,7 @@ async def run_bulk_paypal_direct(update, u, raw):
             caption=f"✅ {len(hits)} صابة PayPal Direct — {CREDIT}")
 
 
-# ---------------- afscv.org ----------------
+# ---------------- afscv ----------------
 async def run_single_afscv(update, u, card):
     if not await gate(update, u, 1):
         return
@@ -934,13 +1056,13 @@ async def run_single_afscv(update, u, card):
         bin_info = await bin_lookup.lookup(p["cc"][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
-            f"🎯 فحص afscv {html.escape(card)}...",
+            f"⚡ <b>𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴 𝗖𝗖...</b>\n\n"
+            f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
+            f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
         async def check_fn(proxy=None):
             return await AFSCV.check(p["cc"], p["mm"], p["yy"], p["cvv"],
                                      proxy=proxy, log=log.info)
-
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
         txt = format_card_result(card, r, bin_info, user_name, proxy_ok, AF.GATE_NAME)
@@ -1057,7 +1179,7 @@ async def chk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if len(a) >= 2:
         return await run_single_shopify(update, u, a[0], a[1], "charge")
     return await update.message.reply_text(
-        "📖 <code>/chk site.com 4242...</code>",
+        "📖 <code>/chk shopify 4242...</code>",
         parse_mode=ParseMode.HTML, reply_markup=kb_main(u["tg_id"]))
 
 
@@ -1067,8 +1189,7 @@ async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if a:
         STATE[u["tg_id"]] = {"step": "shopify_file", "site": a[0]}
         return await update.message.reply_text(
-            f"📄 أرسل ملف .txt\n🌐 {html.escape(a[0])}",
-            parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
+            f"📄 أرسل ملف .txt", reply_markup=kb_cancel())
     STATE[u["tg_id"]] = {"step": "shopify_site"}
     return await update.message.reply_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
 
@@ -1148,10 +1269,8 @@ async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.args = rest.split() if rest else []
 
     handlers = {
-        "chk": chk_cmd, "mchk": mchk_cmd,
-        "st": st_cmd, "mst": mst_cmd,
-        "pp": pp_cmd, "mpp": mpp_cmd,
-        "ppd": ppd_cmd, "mppd": mppd_cmd,
+        "chk": chk_cmd, "mchk": mchk_cmd, "st": st_cmd, "mst": mst_cmd,
+        "pp": pp_cmd, "mpp": mpp_cmd, "ppd": ppd_cmd, "mppd": mppd_cmd,
         "af": af_cmd, "maf": maf_cmd,
     }
     fn = handlers.get(cmd)
@@ -1170,6 +1289,32 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await q.answer()
     u = DB.sync_user(q.from_user)
     tg = q.from_user.id
+
+    # shop management
+    if d.startswith("shop_save:"):
+        sid = int(d.split(":")[1])
+        DB.approve_shop(sid)
+        return await q.edit_message_text("✅ تم الحفظ")
+    if d.startswith("shop_del:"):
+        sid = int(d.split(":")[1])
+        DB.delete_shop(sid)
+        return await q.edit_message_text("🗑 تم الحذف")
+    if d.startswith("shops_list:"):
+        status = d.split(":")[1]
+        shops = DB.list_shops(status=status, limit=20)
+        if not shops:
+            return await q.edit_message_text("لا متاجر.", reply_markup=kb_back())
+        lines = [f"<b>📋 {status} ({len(shops)})</b>\n"]
+        for s in shops:
+            icon = {"approved": "✅", "rejected": "❌", "pending": "⏳"}.get(s["status"], "❔")
+            lines.append(
+                f"{icon} <code>{html.escape(s['domain'])}</code>\n"
+                f"   📦 {s['product_count']} · 💳 {s['has_direct_payment']}")
+        await q.edit_message_text("\n".join(lines[:20]),
+                                  parse_mode=ParseMode.HTML,
+                                  reply_markup=kb_back())
+    if d == "shops_recheck":
+        return await recheck_shops_cmd(update, ctx)
 
     if d == "home":
         STATE.pop(tg, None)
@@ -1231,36 +1376,29 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ok, msg = DB.redeem(tg, t)
         return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
                                                reply_markup=kb_main(tg))
-
     if st and st["step"] == "braintree_card":
         STATE.pop(tg, None)
         return await run_single_braintree(update, u, t.splitlines()[0])
-
     if st and st["step"] == "paypal_card":
         STATE.pop(tg, None)
         return await run_single_paypal(update, u, t.splitlines()[0])
-
     if st and st["step"] == "paypal_direct_card":
         STATE.pop(tg, None)
         return await run_single_paypal_direct(update, u, t.splitlines()[0])
-
     if st and st["step"] == "afscv_card":
         STATE.pop(tg, None)
         return await run_single_afscv(update, u, t.splitlines()[0])
-
     if st and st["step"] == "shopify_site":
         if " " in t or "." not in t:
             return await update.message.reply_text("رابط غير صحيح.")
         st["site"] = t
         st["step"] = "shopify_file"
         return await update.message.reply_text(
-            f"📄 أرسل ملف .txt\n🌐 {html.escape(t)}",
-            parse_mode=ParseMode.HTML, reply_markup=kb_cancel())
-
+            f"📄 أرسل ملف .txt", reply_markup=kb_cancel())
     if not st:
         return await update.message.reply_text(
             "📖 استخدم الأوامر:\n"
-            "• <code>/chk site.com card</code>\n"
+            "• <code>/chk shopify card</code>\n"
             "• <code>/st card</code>\n"
             "• <code>/pp card</code>\n"
             "• <code>/ppd card</code>\n"
@@ -1299,7 +1437,7 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if step == "afscv_file":
         return await run_bulk_afscv(update, u, raw)
     if step == "shopify_file":
-        return await run_bulk_shopify(update, u, site, raw, "charge")
+        return await run_bulk_shopify(update, u, site or "shopify", raw, "charge")
 
 
 # ---------------- admin commands ----------------
@@ -1319,22 +1457,17 @@ async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(
             "مثال: <code>/genkey 30d 5</code>\n"
             "أو <code>/genkey 30d 5 10 3</code>\n"
-            "  (<code>slots</code> <code>devices</code>)\n\n"
             "المدد: <code>" + " ".join(DB.DURATIONS) + "</code>",
             parse_mode=ParseMode.HTML)
-
     label = a[0]
     count = min(int(a[1]), 50) if len(a) > 1 and a[1].isdigit() else 1
     slots = int(a[2]) if len(a) > 2 and a[2].isdigit() else 1
     devices = int(a[3]) if len(a) > 3 and a[3].isdigit() else 1
-
     codes = DB.new_keys(label, count, update.effective_user.id, devices, slots)
     if not codes:
         return await update.message.reply_text("❌ فشل إنشاء المفاتيح.")
-
     days = DB.DURATIONS.get(label, 0)
     days_text = "مدى الحياة" if days >= 36500 else f"{days} يوم"
-
     for code in codes:
         msg = (
             f"⚡ <b>𝙆𝙚𝙮 𝙂𝙚𝙣𝙚𝙧𝙖𝙩𝙚𝙙</b> ⚡\n"
@@ -1347,12 +1480,6 @@ async def genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"<code>/redeem {code}</code>"
         )
         await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
-
-    if count > 1:
-        await update.message.reply_text(
-            f"✅ <b>تم إنشاء {count} مفتاح</b>\n"
-            f"📦 {label} · {slots} users · {devices} devices",
-            parse_mode=ParseMode.HTML)
 
 
 async def keys_cmd(update: Update, _):
@@ -1451,7 +1578,6 @@ async def _store_finder_task(application):
                     disable_web_page_preview=True)
             except Exception as e:
                 log.warning("store_finder: فشل إرسال للأدمن %s: %s", admin_id, e)
-
     try:
         finder = SF.StoreFinder(send_callback=send_to_admins)
         log.info("store_finder: بدء الخدمة")
@@ -1514,7 +1640,6 @@ async def on_err(update, ctx):
     log.exception("err", exc_info=ctx.error)
 
 
-# ---------------- startup ----------------
 async def _post_init(application):
     try:
         application.create_task(SCRAPER.loop())
@@ -1527,16 +1652,19 @@ def main():
     try:
         DB.init()
         log.info("db ready · admins=%s", ADMINS)
-        a = (Application.builder()
-             .token(TOKEN)
-             .post_init(_post_init)
-             .build())
+        # ✅ البروكسي معطل افتراضياً
+        if DB.get_setting("proxy_enabled") is None:
+            DB.set_bool_setting("proxy_enabled", False)
+        a = (Application.builder().token(TOKEN).post_init(_post_init).build())
         for name, fn in [
             ("start", start), ("chk", chk_cmd), ("mchk", mchk_cmd),
             ("st", st_cmd), ("mst", mst_cmd),
             ("pp", pp_cmd), ("mpp", mpp_cmd),
             ("ppd", ppd_cmd), ("mppd", mppd_cmd),
             ("af", af_cmd), ("maf", maf_cmd),
+            ("addshop", addshop_cmd), ("shops", shops_cmd),
+            ("recheckshops", recheck_shops_cmd),
+            ("proxytoggle", proxy_toggle_cmd),
             ("redeem", redeem_cmd), ("me", me_cmd), ("proxy", proxy_cmd),
             ("channel", channel), ("ping", ping), ("cancel", cancel),
             ("admin", admin), ("panel", admin),
