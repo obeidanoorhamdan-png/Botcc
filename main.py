@@ -1,4 +1,4 @@
-"""بوت فحص البطاقات — بدون store_finder."""
+"""بوت فحص البطاقات — نسخة نهائية + إدارة متاجر Shopify."""
 import asyncio
 import html
 import io
@@ -285,6 +285,7 @@ async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- shops admin ----------------
 async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addshop <url> — يضيف متجر واحد."""
     if not is_admin(update.effective_user.id):
         return
     if not ctx.args:
@@ -331,6 +332,140 @@ async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🗑 حذف", callback_data=f"shop_del:{shop['id']}")],
         ])
     await m.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+async def addshops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/addshops — إضافة عدة متاجر دفعة واحدة (روابط أو ملف)."""
+    if not is_admin(update.effective_user.id):
+        return
+
+    # إذا مرر روابط مباشرة
+    if ctx.args:
+        urls = ctx.args
+        return await _process_shop_urls(update, urls)
+
+    # انتظر قائمة روابط أو ملف
+    STATE[update.effective_user.id] = {"step": "addshops"}
+    await update.message.reply_text(
+        "📥 <b>أرسل قائمة روابط المتاجر</b>\n\n"
+        "• رابط في كل سطر\n"
+        "• أو ملف .txt\n\n"
+        "سأفحصها واحداً تلو الآخر وأخبرك بالصالح فقط.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_cancel())
+
+
+async def _process_shop_urls(update: Update, urls: list):
+    """يفحص قائمة روابط واحداً تلو الآخر."""
+    cleaned = []
+    seen = set()
+    for u in urls:
+        u = str(u).strip()
+        if not u:
+            continue
+        if not u.startswith(("http://", "https://")):
+            u = "https://" + u
+        u = u.rstrip("/")
+        if u not in seen:
+            seen.add(u)
+            cleaned.append(u)
+
+    if not cleaned:
+        return await update.message.reply_text("❌ لا روابط صالحة.")
+
+    total = len(cleaned)
+    msg = await update.message.reply_text(
+        f"🔍 <b>فحص {total} متجر...</b>\n"
+        f"⏳ قد يستغرق {total * 15} ثانية تقريباً.",
+        parse_mode=ParseMode.HTML)
+
+    good = []
+    bad = []
+    done = 0
+
+    for url in cleaned:
+        done += 1
+        try:
+            shop = DB.add_shop(url, update.effective_user.id)
+        except Exception:
+            continue
+
+        try:
+            result = await SC.check_shop(url)
+        except Exception as e:
+            result = {"ok": False, "reason": type(e).__name__,
+                      "product_count": 0, "has_direct_payment": False,
+                      "price_min": 0, "price_max": 0, "currency": "USD",
+                      "sample_product": ""}
+
+        try:
+            DB.update_shop_check(
+                shop["id"], result["ok"],
+                result["product_count"], result["has_direct_payment"],
+                result["price_min"], result["price_max"], result["currency"],
+                result["sample_product"], result["reason"])
+        except Exception:
+            pass
+
+        if result["ok"]:
+            good.append((url, result))
+        else:
+            bad.append((url, result["reason"]))
+
+        if done % 3 == 0 or done == total:
+            txt = (
+                f"🔍 <b>فحص {done}/{total}...</b>\n\n"
+                f"✅ صالح: {len(good)}\n"
+                f"❌ فاشل: {len(bad)}"
+            )
+            try:
+                await msg.edit_text(txt, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+
+    report = [f"<b>📊 النتائج</b>\n", f"📦 المجموع: {total}",
+              f"✅ صالح: {len(good)}", f"❌ فاشل: {len(bad)}\n"]
+
+    if good:
+        report.append("<b>✅ الصالح:</b>")
+        for url, res in good:
+            report.append(
+                f"• <code>{html.escape(url)}</code>\n"
+                f"   📦 {res['product_count']} · "
+                f"💳 {res['has_direct_payment']} · "
+                f"💰 ${res['price_min']:.0f}-${res['price_max']:.0f}")
+        report.append("")
+
+    if bad:
+        report.append("<b>❌ الفاشل:</b>")
+        for url, reason in bad[:10]:
+            report.append(f"• <code>{html.escape(url)}</code> — {html.escape(reason)}")
+        if len(bad) > 10:
+            report.append(f"... و {len(bad) - 10} أخرى")
+
+    report.append("\n💡 <b>احفظ الصالح:</b>")
+    report.append("<code>/saveshops</code> — يحفظ كل الصالح")
+
+    await msg.edit_text("\n".join(report)[:4000],
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb_main(update.effective_user.id))
+
+
+async def saveshops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/saveshops — يحفظ كل المتاجر الصالحة (pending → approved)."""
+    if not is_admin(update.effective_user.id):
+        return
+    pending = DB.list_shops(status="pending", limit=1000)
+    saved = 0
+    for s in pending:
+        if s.get("product_count", 0) >= 3 and s.get("has_direct_payment"):
+            DB.approve_shop(s["id"])
+            saved += 1
+    await update.message.reply_text(
+        f"✅ <b>تم الحفظ</b>\n\n"
+        f"📦 المحفوظ: {saved}\n"
+        f"📊 المعتمدة الآن: {DB.count_shops('approved')}",
+        parse_mode=ParseMode.HTML)
 
 
 async def shops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1345,6 +1480,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ok, msg = DB.redeem(tg, t)
         return await update.message.reply_text(msg, parse_mode=ParseMode.HTML,
                                                reply_markup=kb_main(tg))
+    if st and st["step"] == "addshops":
+        STATE.pop(tg, None)
+        urls = [l.strip() for l in t.replace("\r", "").splitlines() if l.strip()]
+        return await _process_shop_urls(update, urls)
     if st and st["step"] == "braintree_card":
         STATE.pop(tg, None)
         return await run_single_braintree(update, u, t.splitlines()[0])
@@ -1383,7 +1522,7 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if tg in BUSY:
         return await update.message.reply_text("⏳ مشغول.")
     valid_steps = ("shopify_file", "braintree_file", "paypal_file",
-                   "paypal_direct_file", "afscv_file")
+                   "paypal_direct_file", "afscv_file", "addshops_file")
     if not st or st["step"] not in valid_steps:
         return await update.message.reply_text("ابدأ من /mchk أو /mst أو /mpp أو /mppd أو /maf.")
     if not (doc.file_name or "").lower().endswith((".txt", ".csv")):
@@ -1396,6 +1535,9 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     step = st["step"]
     STATE.pop(tg, None)
 
+    if step == "addshops_file":
+        urls = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
+        return await _process_shop_urls(update, urls)
     if step == "braintree_file":
         return await run_bulk_braintree(update, u, raw)
     if step == "paypal_file":
@@ -1561,8 +1703,9 @@ def main():
             ("pp", pp_cmd), ("mpp", mpp_cmd),
             ("ppd", ppd_cmd), ("mppd", mppd_cmd),
             ("af", af_cmd), ("maf", maf_cmd),
-            ("addshop", addshop_cmd), ("shops", shops_cmd),
-            ("recheckshops", recheck_shops_cmd),
+            ("addshop", addshop_cmd), ("addshops", addshops_cmd),
+            ("saveshops", saveshops_cmd),
+            ("shops", shops_cmd), ("recheckshops", recheck_shops_cmd),
             ("proxytoggle", proxy_toggle_cmd),
             ("redeem", redeem_cmd), ("me", me_cmd), ("proxy", proxy_cmd),
             ("channel", channel), ("ping", ping), ("cancel", cancel),
