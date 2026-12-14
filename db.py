@@ -1,12 +1,11 @@
 """طبقة التخزين — PostgreSQL (Aiven) أو SQLite احتياطياً."""
 import os
+import random
 import secrets
 import threading
 import time
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-
-# كشف Aiven / PostgreSQL
 USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 
 if USE_PG:
@@ -23,7 +22,6 @@ if not USE_PG:
 DB_PATH = os.getenv("DB_PATH", "data.db")
 LOCK = threading.RLock()
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-
 DURATIONS = {"1d": 1, "3d": 3, "7d": 7, "14d": 14, "30d": 30,
              "90d": 90, "365d": 365, "LTD": 36500}
 FREE_DAILY = int(os.getenv("FREE_DAILY", "1000"))
@@ -79,6 +77,28 @@ CREATE TABLE IF NOT EXISTS purchases(
   created_at DOUBLE PRECISION
 );
 CREATE INDEX IF NOT EXISTS ix_purchases_user ON purchases(tg_id);
+CREATE TABLE IF NOT EXISTS shops(
+  id SERIAL PRIMARY KEY,
+  url TEXT UNIQUE NOT NULL,
+  domain TEXT NOT NULL,
+  status TEXT DEFAULT 'pending',
+  product_count INTEGER DEFAULT 0,
+  has_direct_payment INTEGER DEFAULT 0,
+  price_min DOUBLE PRECISION DEFAULT 0,
+  price_max DOUBLE PRECISION DEFAULT 0,
+  currency TEXT DEFAULT 'USD',
+  sample_product TEXT,
+  reason TEXT,
+  added_by BIGINT,
+  added_at DOUBLE PRECISION,
+  checked_at DOUBLE PRECISION,
+  last_used_at DOUBLE PRECISION,
+  use_count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 """
 
 SCHEMA_SQLITE = """
@@ -114,6 +134,28 @@ CREATE TABLE IF NOT EXISTS purchases(
   created_at REAL
 );
 CREATE INDEX IF NOT EXISTS ix_purchases_user ON purchases(tg_id);
+CREATE TABLE IF NOT EXISTS shops(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  url TEXT UNIQUE NOT NULL,
+  domain TEXT NOT NULL,
+  status TEXT DEFAULT 'pending',
+  product_count INTEGER DEFAULT 0,
+  has_direct_payment INTEGER DEFAULT 0,
+  price_min REAL DEFAULT 0,
+  price_max REAL DEFAULT 0,
+  currency TEXT DEFAULT 'USD',
+  sample_product TEXT,
+  reason TEXT,
+  added_by INTEGER,
+  added_at REAL,
+  checked_at REAL,
+  last_used_at REAL,
+  use_count INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 """
 
 _pg_pool = None
@@ -123,13 +165,11 @@ def _con():
     global _pg_pool
     if USE_PG:
         if _pg_pool is None:
-            # Aiven يتطلب SSL
             dsn = DATABASE_URL
             if "sslmode" not in dsn:
                 dsn += "?sslmode=require" if "?" not in dsn else "&sslmode=require"
             _pg_pool = psycopg2.pool.SimpleConnectionPool(
-                1, 20, dsn, cursor_factory=RealDictCursor
-            )
+                1, 20, dsn, cursor_factory=RealDictCursor)
         return _pg_pool.getconn()
     c = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
     c.row_factory = sqlite3.Row
@@ -162,7 +202,6 @@ def init():
                     except Exception as e:
                         print(f"[db init] skip: {e}")
             c.commit()
-            # migration: slots
             try:
                 cur.execute("ALTER TABLE keys ADD COLUMN slots INTEGER DEFAULT 1")
                 c.commit()
@@ -181,10 +220,7 @@ def q(sql, args=()):
                 sql = sql.replace("?", "%s")
             cur.execute(sql, args)
             c.commit()
-            if cur.description:
-                rows = [dict(r) for r in cur.fetchall()]
-            else:
-                rows = []
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
         finally:
             _release(c)
         return rows
@@ -213,7 +249,6 @@ def _norm_code(code):
 # ---------------- users ----------------
 def sync_user(u):
     with LOCK:
-        # UPSERT works in both PG and SQLite 3.24+
         q("""INSERT INTO users(tg_id,username,first_name,lang,premium,created_at,last_seen)
              VALUES(?,?,?,?,?,?,?)
              ON CONFLICT(tg_id) DO UPDATE SET
@@ -453,3 +488,99 @@ def all_purchases(limit=100):
 
 def mark_purchase_paid(purchase_id):
     q("UPDATE purchases SET status='paid' WHERE id=?", (purchase_id,))
+
+
+# ---------------- shops ----------------
+def add_shop(url, added_by):
+    domain = url.replace("https://", "").replace("http://", "").strip("/").split("/")[0]
+    full_url = f"https://{domain}"
+    q("""INSERT INTO shops(url, domain, added_by, added_at, status)
+         VALUES(?,?,?,?,?)
+         ON CONFLICT(url) DO UPDATE SET
+           added_by=excluded.added_by, added_at=excluded.added_at""",
+      (full_url, domain, added_by, time.time(), "pending"))
+    return get_shop_by_url(full_url)
+
+
+def get_shop_by_url(url):
+    return q1("SELECT * FROM shops WHERE url=?", (url,))
+
+
+def get_shop(shop_id):
+    return q1("SELECT * FROM shops WHERE id=?", (shop_id,))
+
+
+def update_shop_check(shop_id, ok, product_count=0, has_direct_payment=False,
+                      price_min=0, price_max=0, currency="USD",
+                      sample_product="", reason=""):
+    status = "approved" if ok else "rejected"
+    q("""UPDATE shops SET
+           status=?, product_count=?, has_direct_payment=?,
+           price_min=?, price_max=?, currency=?, sample_product=?,
+           reason=?, checked_at=?
+         WHERE id=?""",
+      (status, product_count, int(has_direct_payment),
+       price_min, price_max, currency, sample_product,
+       reason, time.time(), shop_id))
+
+
+def approve_shop(shop_id):
+    q("UPDATE shops SET status='approved' WHERE id=?", (shop_id,))
+
+
+def reject_shop(shop_id):
+    q("UPDATE shops SET status='rejected' WHERE id=?", (shop_id,))
+
+
+def list_shops(status=None, limit=100):
+    if status:
+        return q("SELECT * FROM shops WHERE status=? ORDER BY added_at DESC LIMIT ?",
+                 (status, limit))
+    return q("SELECT * FROM shops ORDER BY added_at DESC LIMIT ?", (limit,))
+
+
+def count_shops(status=None):
+    if status:
+        return (q1("SELECT COUNT(*) c FROM shops WHERE status=?", (status,)) or {}).get("c", 0)
+    return (q1("SELECT COUNT(*) c FROM shops") or {}).get("c", 0)
+
+
+def get_random_shop():
+    shops = q("SELECT * FROM shops WHERE status='approved'")
+    if not shops:
+        return None
+    return random.choice(shops)
+
+
+def delete_shop(shop_id):
+    q("DELETE FROM shops WHERE id=?", (shop_id,))
+
+
+def mark_shop_used(shop_id):
+    q("UPDATE shops SET last_used_at=?, use_count=use_count+1 WHERE id=?",
+      (time.time(), shop_id))
+
+
+# ---------------- settings ----------------
+def get_setting(key, default=None):
+    r = q1("SELECT value FROM settings WHERE key=?", (key,))
+    if not r:
+        return default
+    return r["value"]
+
+
+def set_setting(key, value):
+    q("""INSERT INTO settings(key, value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+      (key, str(value)))
+
+
+def get_bool_setting(key, default=False):
+    v = get_setting(key)
+    if v is None:
+        return default
+    return v.lower() in ("1", "true", "yes", "on")
+
+
+def set_bool_setting(key, value):
+    set_setting(key, "1" if value else "0")
