@@ -1,4 +1,4 @@
-"""shop_checker.py — فحص متاجر Shopify."""
+"""shop_checker.py — فحص متاجر Shopify (نسخة مُصححة)."""
 import logging
 import re
 
@@ -8,6 +8,18 @@ log = logging.getLogger("shop_checker")
 
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+# ✅ علامات وجود بوابة دفع في /checkout
+PAYMENT_MARKERS = [
+    r'name="checkout\[payment_method\]',
+    r'stripe\.com',
+    r'js\.stripe\.com',
+    r'paypal\.com',
+    r'checkout\.shopify\.com',
+    r'data-payment-method',
+    r'paymentMethodIdentifier',
+    r'payment-method',
+]
 
 
 async def check_shop(url: str) -> dict:
@@ -23,6 +35,7 @@ async def check_shop(url: str) -> dict:
     try:
         async with httpx.AsyncClient(timeout=30, verify=False,
                                      follow_redirects=True) as c:
+            # 1) /products.json
             try:
                 r = await c.get(f"{base}/products.json?limit=50",
                                 headers={"user-agent": USER_AGENT})
@@ -52,6 +65,7 @@ async def check_shop(url: str) -> dict:
                 result["reason"] = f"منتجات قليلة ({len(products)})"
                 return result
 
+            # demo markers
             demo = ["shopify t-shirt", "example product", "sample product", "demo product"]
             for p in products[:5]:
                 t = (p.get("title") or "").lower()
@@ -59,11 +73,13 @@ async def check_shop(url: str) -> dict:
                     result["reason"] = "متجر demo"
                     return result
 
+            # 2) منتجات متوفرة + أسعار
             available = []
             prices = []
             for p in products:
                 for v in p.get("variants", []):
-                    if v.get("available"):
+                    # ✅ إذا available غير موجود → افترض متوفر
+                    if v.get("available", True):
                         available.append((p, v))
                         try:
                             prices.append(float(v.get("price", 0)))
@@ -83,6 +99,7 @@ async def check_shop(url: str) -> dict:
                     result["reason"] = "سعر غير معقول"
                     return result
 
+            # 3) عملة
             try:
                 sr = await c.get(f"{base}/meta.json",
                                  headers={"user-agent": USER_AGENT})
@@ -91,13 +108,9 @@ async def check_shop(url: str) -> dict:
             except Exception:
                 pass
 
+            # 4) إضافة للسلة + checkout
+            payment_ok = False
             try:
-                cart = await c.get(f"{base}/cart.js",
-                                   headers={"user-agent": USER_AGENT})
-                if cart.status_code != 200:
-                    result["reason"] = "فشل جلب السلة"
-                    return result
-
                 variant_id = available[0][1]["id"]
                 add = await c.post(
                     f"{base}/cart/add.js",
@@ -115,19 +128,27 @@ async def check_shop(url: str) -> dict:
                                        headers={"user-agent": USER_AGENT,
                                                 "referer": f"{base}/cart"},
                                        follow_redirects=True)
+                checkout_text = checkout.text
 
-                m = re.search(
-                    r'paymentMethodIdentifier&quot;:&quot;([^&]+)&quot;',
-                    checkout.text)
-                if m and m.group(1).strip():
-                    result["has_direct_payment"] = True
-                else:
-                    result["reason"] = "لا يدعم الدفع المباشر"
-                    return result
+                # ✅ فحص علامات الدفع (أوسع من paymentMethodIdentifier)
+                for marker in PAYMENT_MARKERS:
+                    if re.search(marker, checkout_text, re.IGNORECASE):
+                        payment_ok = True
+                        break
+
+                # ✅ فحص إضافي: إذا checkout URL يحتوي على /checkouts/ → Shopify
+                if not payment_ok and "/checkouts/" in str(checkout.url).lower():
+                    payment_ok = True
+
             except Exception as e:
                 result["reason"] = f"فشل فحص الدفع: {type(e).__name__}"
                 return result
 
+            if not payment_ok:
+                result["reason"] = "لا يدعم الدفع المباشر"
+                return result
+
+            result["has_direct_payment"] = True
             result["ok"] = True
             result["reason"] = "متجر صالح"
             return result
