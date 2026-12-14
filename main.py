@@ -1,4 +1,4 @@
-"""بوت فحص البطاقات — نسخة نهائية + إدارة متاجر Shopify."""
+"""بوت فحص البطاقات — بدون store_finder."""
 import asyncio
 import html
 import io
@@ -24,7 +24,6 @@ import paypal_engine as PPE
 import px as PX
 import scraper as SCRAPER
 import shop_checker as SC
-import store_finder as SF
 from engine import CREDIT, ShopifyChecker, mask, parse_card
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -53,8 +52,6 @@ PAYPAL = PPE.PayPalChecker()
 PAYPAL_DIRECT = PPD.PayPalDirect()
 AFSCV = AF.AfscvChecker()
 
-STORE_FINDER_TASK = None
-
 app = Flask(__name__)
 
 
@@ -62,11 +59,9 @@ app = Flask(__name__)
 @app.route("/health")
 def health():
     s = SCRAPER.last_stats()
-    sf_status = "running" if (STORE_FINDER_TASK and not STORE_FINDER_TASK.done()) else "stopped"
     return jsonify(status="ok", credit=CREDIT,
                    uptime=round(time.time() - STARTED),
                    scraper=s, last_run=SCRAPER.last_run(),
-                   store_finder=sf_status,
                    shops_approved=DB.count_shops("approved"))
 
 
@@ -127,7 +122,7 @@ WELCOME = (
     "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
     "<b>📖 الأوامر:</b>\n"
-    "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
+    "🔎 <code>/chk shopify card</code> — Shopify\n"
     "💳 <code>/st card</code> — Braintree\n"
     "💰 <code>/pp card</code> — PayPal\n"
     "💎 <code>/ppd card</code> — PayPal Direct\n"
@@ -135,8 +130,7 @@ WELCOME = (
     "📄 <code>/mchk shopify</code> — Shopify ملف\n"
     "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
     "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
-    "👤 <code>/me</code> — حسابي\n\n"
-    "💡 البوت يستخدم بروكسياته تلقائياً"
+    "👤 <code>/me</code> — حسابي"
 )
 
 
@@ -233,7 +227,7 @@ async def buy_proxy_text():
 async def help_text():
     return (
         "<b>📖 الأوامر</b>\n\n"
-        "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
+        "🔎 <code>/chk shopify card</code> — Shopify\n"
         "💳 <code>/st card</code> — Braintree\n"
         "💰 <code>/pp card</code> — PayPal\n"
         "💎 <code>/ppd card</code> — PayPal Direct\n"
@@ -291,7 +285,6 @@ async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- shops admin ----------------
 async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/addshop <url> — يضيف متجر ويفحصه."""
     if not is_admin(update.effective_user.id):
         return
     if not ctx.args:
@@ -337,12 +330,10 @@ async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🗑 حذف", callback_data=f"shop_del:{shop['id']}")],
         ])
-
     await m.edit_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
 async def shops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/shops — قائمة المتاجر."""
     if not is_admin(update.effective_user.id):
         return
     approved = DB.count_shops("approved")
@@ -397,17 +388,7 @@ async def proxy_toggle_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.HTML)
 
 
-# ---------------- رسائل ----------------
-def _hide_proxy(p):
-    if not p:
-        return "direct"
-    try:
-        host = p.split("://")[1].split("@")[-1].split(":")[0]
-        return f"{host[:8]}…"
-    except Exception:
-        return "•"
-
-
+# ---------------- messages ----------------
 async def push_hit(bot, user_tg, r):
     return
 
@@ -516,15 +497,12 @@ async def run_single_shopify(update, u, site, card, mode):
         p = parse_card(normalize_card(card))
         if not p:
             return await update.message.reply_text("❌ صيغة البطاقة غير صالحة.")
-
-        # ✅ متجر عشوائي
         if site.lower() in ("shopify", "shop", "random"):
             shop = DB.get_random_shop()
             if not shop:
                 return await update.message.reply_text("❌ لا يوجد متجر متاح حالياً.")
             site = shop["url"]
             DB.mark_shop_used(shop["id"])
-
         bin_info = await bin_lookup.lookup(p[0][:6])
         user_name = get_user_name(u)
         m = await update.message.reply_text(
@@ -532,14 +510,11 @@ async def run_single_shopify(update, u, site, card, mode):
             f"⚡ <b>𝗖𝗖:</b> <code>{html.escape(mask(card))}</code>\n"
             f"⚡ <b>𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴 𝘄𝗶𝘁𝗵 𝗴𝗮𝘁𝗲𝘄𝗮𝘆...</b>",
             parse_mode=ParseMode.HTML)
-
         async def check_fn(proxy=None):
             return await CHECKER.check(site, *p, mode=mode,
                                        proxy=proxy, log=log.info)
-
         r, proxy_ok = await run_check_with_fallback(check_fn, u, card)
         DB.add_usage(u["tg_id"], 1)
-        # ✅ لا نعرض site
         gate_name = f"Shopify Payments [{r.get('price') or 'N/A'}]"
         txt = format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name)
         txt += f"\n\n{quota_line(DB.get_user(u['tg_id']))}"
@@ -588,7 +563,6 @@ async def run_bulk_shopify(update, u, site, raw, mode):
         if not p:
             return {"status": "ERROR", "message": "صيغة غير صالحة",
                     "card": c, "elapsed": 0, "proxy": "-"}
-        # متجر عشوائي لكل بطاقة
         if site.lower() in ("shopify", "shop", "random"):
             shop = DB.get_random_shop()
             if not shop:
@@ -1188,8 +1162,7 @@ async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     a = ctx.args
     if a:
         STATE[u["tg_id"]] = {"step": "shopify_file", "site": a[0]}
-        return await update.message.reply_text(
-            f"📄 أرسل ملف .txt", reply_markup=kb_cancel())
+        return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
     STATE[u["tg_id"]] = {"step": "shopify_site"}
     return await update.message.reply_text("🔗 أرسل رابط المتجر:", reply_markup=kb_cancel())
 
@@ -1267,7 +1240,6 @@ async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cmd = parts[0].lower()
     rest = parts[1] if len(parts) > 1 else ""
     ctx.args = rest.split() if rest else []
-
     handlers = {
         "chk": chk_cmd, "mchk": mchk_cmd, "st": st_cmd, "mst": mst_cmd,
         "pp": pp_cmd, "mpp": mpp_cmd, "ppd": ppd_cmd, "mppd": mppd_cmd,
@@ -1282,15 +1254,12 @@ async def dot_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     d = q.data
-
     if d.startswith("adm_"):
         return await ADM.handle_admin_callback(update, ctx)
-
     await q.answer()
     u = DB.sync_user(q.from_user)
     tg = q.from_user.id
 
-    # shop management
     if d.startswith("shop_save:"):
         sid = int(d.split(":")[1])
         DB.approve_shop(sid)
@@ -1393,8 +1362,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text("رابط غير صحيح.")
         st["site"] = t
         st["step"] = "shopify_file"
-        return await update.message.reply_text(
-            f"📄 أرسل ملف .txt", reply_markup=kb_cancel())
+        return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
     if not st:
         return await update.message.reply_text(
             "📖 استخدم الأوامر:\n"
@@ -1568,74 +1536,6 @@ async def broadcast_free(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🎁 {ok} وصل.")
 
 
-# ---------------- store_finder ----------------
-async def _store_finder_task(application):
-    async def send_to_admins(text):
-        for admin_id in ADMINS:
-            try:
-                await application.bot.send_message(
-                    admin_id, text, parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True)
-            except Exception as e:
-                log.warning("store_finder: فشل إرسال للأدمن %s: %s", admin_id, e)
-    try:
-        finder = SF.StoreFinder(send_callback=send_to_admins)
-        log.info("store_finder: بدء الخدمة")
-        await finder.run()
-    except asyncio.CancelledError:
-        log.info("store_finder: تم الإيقاف")
-        raise
-    except Exception as e:
-        log.exception("store_finder: خطأ: %s", e)
-
-
-async def start_finder_from_panel(application):
-    global STORE_FINDER_TASK
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        return False
-    STORE_FINDER_TASK = asyncio.create_task(_store_finder_task(application))
-    return True
-
-
-def stop_finder_from_panel():
-    global STORE_FINDER_TASK
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        STORE_FINDER_TASK.cancel()
-        STORE_FINDER_TASK = None
-        return True
-    return False
-
-
-async def stores_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    global STORE_FINDER_TASK
-    if not is_admin(update.effective_user.id):
-        return
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        return await update.message.reply_text("⚠️ store_finder يعمل بالفعل.")
-    STORE_FINDER_TASK = asyncio.create_task(_store_finder_task(ctx.application))
-    await update.message.reply_text("✅ بدأ باحث المتاجر.\nللإيقاف: /stores_stop")
-
-
-async def stores_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    global STORE_FINDER_TASK
-    if not is_admin(update.effective_user.id):
-        return
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        STORE_FINDER_TASK.cancel()
-        STORE_FINDER_TASK = None
-        return await update.message.reply_text("🛑 تم إيقاف باحث المتاجر.")
-    await update.message.reply_text("ℹ️ store_finder لا يعمل.")
-
-
-async def stores_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    if STORE_FINDER_TASK and not STORE_FINDER_TASK.done():
-        await update.message.reply_text("🟢 store_finder يعمل الآن.")
-    else:
-        await update.message.reply_text("🔴 store_finder متوقف.\nللبدء: /stores_start")
-
-
 async def on_err(update, ctx):
     log.exception("err", exc_info=ctx.error)
 
@@ -1652,7 +1552,6 @@ def main():
     try:
         DB.init()
         log.info("db ready · admins=%s", ADMINS)
-        # ✅ البروكسي معطل افتراضياً
         if DB.get_setting("proxy_enabled") is None:
             DB.set_bool_setting("proxy_enabled", False)
         a = (Application.builder().token(TOKEN).post_init(_post_init).build())
@@ -1671,8 +1570,6 @@ def main():
             ("genkey", genkey), ("keys", keys_cmd),
             ("revoke", revoke), ("resetdev", resetdev), ("broadcast", broadcast),
             ("broadcast_pro", broadcast_pro), ("broadcast_free", broadcast_free),
-            ("stores_start", stores_start), ("stores_stop", stores_stop),
-            ("stores_status", stores_status),
         ]:
             a.add_handler(CommandHandler(name, fn))
         a.add_handler(CallbackQueryHandler(on_button))
