@@ -122,12 +122,14 @@ WELCOME = (
     "<b>🤖 بوت فحص البطاقات</b>\n"
     f"<i>{CREDIT}</i>\n\n"
     "<b>📖 الأوامر:</b>\n"
-    "🔎 <code>/chk shopify card</code> — Shopify\n"
+    "🔎 <code>/chk card</code> — Shopify (متجر عشوائي)\n"
+    "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
+    "🔎 <code>/chk site.com card</code> — Shopify (متجر محدد)\n"
     "💳 <code>/st card</code> — Braintree\n"
     "💰 <code>/pp card</code> — PayPal\n"
     "💎 <code>/ppd card</code> — PayPal Direct\n"
     "🎯 <code>/af card</code> — afscv\n"
-    "📄 <code>/mchk shopify</code> — Shopify ملف\n"
+    "📄 <code>/mchk card</code> — Shopify ملف\n"
     "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
     "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
     "👤 <code>/me</code> — حسابي"
@@ -227,12 +229,14 @@ async def buy_proxy_text():
 async def help_text():
     return (
         "<b>📖 الأوامر</b>\n\n"
-        "🔎 <code>/chk shopify card</code> — Shopify\n"
+        "🔎 <code>/chk card</code> — Shopify (متجر عشوائي)\n"
+        "🔎 <code>/chk shopify card</code> — Shopify (متجر عشوائي)\n"
+        "🔎 <code>/chk site.com card</code> — Shopify (متجر محدد)\n"
         "💳 <code>/st card</code> — Braintree\n"
         "💰 <code>/pp card</code> — PayPal\n"
         "💎 <code>/ppd card</code> — PayPal Direct\n"
         "🎯 <code>/af card</code> — afscv\n"
-        "📄 <code>/mchk shopify</code> — Shopify ملف\n"
+        "📄 <code>/mchk</code> — Shopify ملف\n"
         "🗂 <code>/mst</code> · <code>/mpp</code> · <code>/mppd</code> · <code>/maf</code>\n"
         "🔑 <code>/redeem</code> — تفعيل مفتاح\n"
         "👤 <code>/me</code> — حسابي"
@@ -285,7 +289,6 @@ async def proxy_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- shops admin ----------------
 async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/addshop <url> — يضيف متجر واحد."""
     if not is_admin(update.effective_user.id):
         return
     if not ctx.args:
@@ -335,16 +338,10 @@ async def addshop_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def addshops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/addshops — إضافة عدة متاجر دفعة واحدة (روابط أو ملف)."""
     if not is_admin(update.effective_user.id):
         return
-
-    # إذا مرر روابط مباشرة
     if ctx.args:
-        urls = ctx.args
-        return await _process_shop_urls(update, urls)
-
-    # انتظر قائمة روابط أو ملف
+        return await _process_shop_urls(update, ctx.args)
     STATE[update.effective_user.id] = {"step": "addshops"}
     await update.message.reply_text(
         "📥 <b>أرسل قائمة روابط المتاجر</b>\n\n"
@@ -356,7 +353,6 @@ async def addshops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def _process_shop_urls(update: Update, urls: list):
-    """يفحص قائمة روابط واحداً تلو الآخر."""
     cleaned = []
     seen = set()
     for u in urls:
@@ -452,7 +448,6 @@ async def _process_shop_urls(update: Update, urls: list):
 
 
 async def saveshops_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/saveshops — يحفظ كل المتاجر الصالحة (pending → approved)."""
     if not is_admin(update.effective_user.id):
         return
     pending = DB.list_shops(status="pending", limit=1000)
@@ -1283,13 +1278,26 @@ async def run_bulk_afscv(update, u, raw):
 
 # ---------------- commands ----------------
 async def chk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/chk card — Shopify (متجر عشوائي)."""
     u = DB.sync_user(update.effective_user)
     a = ctx.args
+
+    # ✅ بطاقة فقط → متجر عشوائي
+    if len(a) == 1:
+        return await run_single_shopify(update, u, "shopify", a[0], "charge")
+
+    # ✅ shopify/site + card
     if len(a) >= 2:
         return await run_single_shopify(update, u, a[0], a[1], "charge")
+
+    # لا شيء
     return await update.message.reply_text(
-        "📖 <code>/chk shopify 4242...</code>",
-        parse_mode=ParseMode.HTML, reply_markup=kb_main(u["tg_id"]))
+        "📖 <b>الاستخدام:</b>\n"
+        "• <code>/chk CARD</code> — متجر عشوائي\n"
+        "• <code>/chk shopify CARD</code> — متجر عشوائي\n"
+        "• <code>/chk site.com CARD</code> — متجر محدد",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_main(u["tg_id"]))
 
 
 async def mchk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1505,7 +1513,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not st:
         return await update.message.reply_text(
             "📖 استخدم الأوامر:\n"
-            "• <code>/chk shopify card</code>\n"
+            "• <code>/chk card</code>\n"
             "• <code>/st card</code>\n"
             "• <code>/pp card</code>\n"
             "• <code>/ppd card</code>\n"
