@@ -13,3 +13,5 @@ colorama
 faker
 capsolver
 curl_cffi
+cloudscraper
+requests-toolbelt
