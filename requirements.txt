@@ -9,3 +9,7 @@ aiohttp
 requests-toolbelt
 user-agent
 psycopg2-binary
+colorama
+faker
+capsolver
+curl_cffi
