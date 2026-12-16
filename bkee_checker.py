@@ -1,7 +1,7 @@
 """
 ╔══════════════════════════════════════════════════════════════════════╗
-║  BKEE / CYBERSOURCE CHECKER — 𝑨𝑩𝑩𝑨𝑺 ☠                              ║
-║  المطور: @v_3vw  |  القناة: @B313_P                                  ║
+║  BKEE / CYBERSOURCE CHECKER — 𝙊𝘽𝙀𝙄𝘿𝘼 ☠                              ║
+║  المطور: @VT_TS  |  القناة: @Obeidachkbot                                  ║
 ║  © جميع الحقوق محفوظة                                                ║
 ╚══════════════════════════════════════════════════════════════════════╝
 
@@ -38,8 +38,8 @@ CAPSOLVER_KEY = "CAP-5AFDC06247B975488A80CD0673DFB730830A3AF69CA853FE4C8B7FE601F
 capsolver.api_key = CAPSOLVER_KEY
 
 BKEE_CREDIT  = "𝙊𝘽𝙀𝙄𝘿𝘼 ☠ Bkee/Cybersource Checker"
-BKEE_CHANNEL = "@B313_P"
-BKEE_DEV     = "@v_3vw"
+BKEE_CHANNEL = "@Obeidachkbot"
+BKEE_DEV     = "@VT_TS"
 
 LINK = "https://www.bkee.com"
 PRODUCT_URL = "https://www.bkee.com/200ax-5-8.html"
