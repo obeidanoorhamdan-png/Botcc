@@ -71,8 +71,8 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger("bot")
 
 TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/YourChannel")
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "https://t.me/YourAdmin")
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/Obeidachkbot")
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "https://t.me/VT_TS")
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 CONC = int(os.getenv("MAX_CONCURRENT", "20"))
 COOL_FREE = int(os.getenv("COOLDOWN_FREE", "20"))
@@ -155,7 +155,6 @@ async def bin_info_of(prefix):
 
 
 async def get_bin_info_async(card_num):
-    """BIN info — يستخدم bin_lookup إذا متاح."""
     if bin_lookup is None:
         return {"bank": "—", "country": "—", "flag": "🌍", "type": "—", "level": "—"}
     try:
@@ -196,7 +195,8 @@ def kb_back():
 
 WELCOME = (
     "<b>🤖 بوت فحص Shopify + Stripe + Bkee</b>\n"
-    f"<i>{CREDIT}</i>\n\n"
+    f"<i>{CREDIT}</i>\n"
+    "<i>𝙊𝘽𝙀𝙄𝘿𝘼 ☠ · @VT_TS · @Obeidachkbot</i>\n\n"
     "<b>📖 الأوامر:</b>\n"
     "🔎 <code>/sh card</code> — Shopify (متجر عشوائي)\n"
     "🔎 <code>/sh site.com card</code> — Shopify (متجر محدد)\n"
@@ -224,7 +224,6 @@ def quota_line(u):
 
 
 def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
-    """نتيجة Shopify — بدون أزرار."""
     raw = (r.get("message") or "-")[:80]
     status = r.get("status", "ERROR")
     flag = bin_info.get("country_flag") or ""
@@ -241,7 +240,10 @@ def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
         f"⸺⸺⸺⸺⸺\n"
         f"👤 <b>User :</b> {html.escape(user_name)}\n"
         f"🌐 <b>Proxy :</b> {'Live 🟢' if proxy_ok else 'Direct 🔴'}\n"
-        f"⸺⸺⸺⸺⸺"
+        f"⸺⸺⸺⸺⸺\n"
+        f"📢 <b>Channel</b>: @Obeidachkbot\n"
+        f"👤 <b>Dev</b>: @VT_TS\n"
+        f"<i>𝙊𝘽𝙀𝙄𝘿𝘼 ☠ Shopify Checker</i>"
     )
 
 
@@ -249,7 +251,6 @@ def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
 #  STRIPE — نتيجة + تشغيل
 # ═══════════════════════════════════════════════════════════════════
 async def stripe_build_result_async(card, result, elapsed, checker_name, proxy_ok=True):
-    """نتيجة Stripe — بدون أزرار."""
     if stripe_classify:
         status, icon = stripe_classify(result)
     else:
@@ -341,7 +342,6 @@ async def stripe_run_with_fallback(card_raw, u):
 
 
 async def stripe_run_single(update, u, card_raw):
-    """فحص Stripe — بدون أزرار أسفل النتيجة."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text("❌ stripe_checker.py غير مربوط.")
     if not await gate(update, u, 1):
@@ -363,7 +363,6 @@ async def stripe_run_single(update, u, card_raw):
         name = get_user_name(u)
         text = await stripe_build_result_async(card_raw, result, elapsed, name, proxy_ok)
         text += f"\n\n{quota_line(DB.get_user(tg))}"
-        # ⚠️ بدون reply_markup — الأزرار تظهر فقط عند /start
         await m.edit_text(text, parse_mode=ParseMode.HTML,
                           disable_web_page_preview=True)
     finally:
@@ -371,7 +370,6 @@ async def stripe_run_single(update, u, card_raw):
 
 
 async def stripe_run_bulk(update, u, cards):
-    """كومبو Stripe — بدون أزرار."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text("❌ stripe_checker.py غير مربوط.")
     if not cards:
@@ -457,7 +455,6 @@ async def stripe_run_bulk(update, u, cards):
 #  BKEE / CYBERSOURCE — نتيجة + تشغيل
 # ═══════════════════════════════════════════════════════════════════
 async def bkee_build_result_async(card, result, elapsed, checker_name, proxy_ok=True):
-    """نتيجة Bkee/Cybersource — بدون أزرار."""
     if bkee_classify:
         status, icon = bkee_classify(result)
     else:
@@ -549,7 +546,6 @@ async def bkee_run_with_fallback(card_raw, u, amount="10"):
 
 
 async def bkee_run_single(update, u, card_raw, amount="10"):
-    """فحص Bkee — بدون أزرار أسفل النتيجة."""
     if not BKEE_AVAILABLE:
         return await update.message.reply_text("❌ bkee_checker.py غير مربوط.")
     if not await gate(update, u, 1):
@@ -571,7 +567,6 @@ async def bkee_run_single(update, u, card_raw, amount="10"):
         name = get_user_name(u)
         text = await bkee_build_result_async(card_raw, result, elapsed, name, proxy_ok)
         text += f"\n\n{quota_line(DB.get_user(tg))}"
-        # ⚠️ بدون reply_markup — الأزرار تظهر فقط عند /start
         await m.edit_text(text, parse_mode=ParseMode.HTML,
                           disable_web_page_preview=True)
     finally:
@@ -579,7 +574,6 @@ async def bkee_run_single(update, u, card_raw, amount="10"):
 
 
 async def bkee_run_bulk(update, u, cards, amount="10"):
-    """كومبو Bkee — بدون أزرار."""
     if not BKEE_AVAILABLE:
         return await update.message.reply_text("❌ bkee_checker.py غير مربوط.")
     if not cards:
@@ -774,7 +768,6 @@ async def run_single(update, u, raw, site=None):
         txt = format_card_result(card, r, info, get_user_name(u), proxy_ok,
                                  f"Shopify Payments [{r.get('price') or 'N/A'}]")
         txt += f"\n\n{quota_line(DB.get_user(u['tg_id']))}"
-        # ⚠️ بدون reply_markup
         await m.edit_text(txt, parse_mode=ParseMode.HTML,
                           disable_web_page_preview=True)
     finally:
@@ -871,7 +864,6 @@ async def run_bulk(update, u, raw, site=None):
         f"{ICONS.get(k, '❔')} {k}: <b>{v}</b>" for k, v in sorted(c.items()))
     if bad:
         summary += f"\nسطور خربانة: {bad}"
-    # ⚠️ بدون reply_markup
     await msg.edit_text(summary, parse_mode=ParseMode.HTML)
 
     if hits:
@@ -888,7 +880,6 @@ async def run_bulk(update, u, raw, site=None):
 # ---------------- commands ----------------
 async def start(update: Update, _):
     u = DB.sync_user(update.effective_user)
-    # ✅ الأزرار هنا فقط
     await update.message.reply_text(WELCOME + "\n\n" + quota_line(u),
                                     parse_mode=ParseMode.HTML,
                                     reply_markup=kb_main(u["tg_id"]))
@@ -989,7 +980,6 @@ async def stm_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def bk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """ /bk card|mm|yy|cvv  → فحص Bkee/Cybersource """
     u = DB.sync_user(update.effective_user)
     a = ctx.args
     if not a:
@@ -1011,7 +1001,6 @@ async def bk_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def bkm_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """ /bkm  → كومبو Bkee """
     u = DB.sync_user(update.effective_user)
     STATE[u["tg_id"]] = {"step": "bkee_bulk"}
     await update.message.reply_text(
@@ -1239,7 +1228,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         st["site"] = t
         st["step"] = "shopify_file"
         return await update.message.reply_text("📄 أرسل ملف .txt", reply_markup=kb_cancel())
-    # ═══ Stripe card ═══
     if step == "stripe_card":
         STATE.pop(tg, None)
         if not parse_card(normalize_card(t)):
@@ -1247,7 +1235,6 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "❌ صيغة البطاقة غير صالحة.\nمثال: <code>4242424242424242|12|28|123</code>",
                 parse_mode=ParseMode.HTML)
         return await stripe_run_single(update, u, normalize_card(t))
-    # ═══ Bkee card ═══
     if step == "bkee_card":
         STATE.pop(tg, None)
         if not parse_card(normalize_card(t)):
@@ -1279,7 +1266,6 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not st:
         return
 
-    # ═══ Stripe Combo ═══
     if st["step"] == "stripe_bulk":
         STATE.pop(tg, None)
         lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
@@ -1297,7 +1283,6 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text("❌ لا بطاقات صالحة في الملف.")
         return await stripe_run_bulk(update, u, cards)
 
-    # ═══ Bkee Combo ═══
     if st["step"] == "bkee_bulk":
         STATE.pop(tg, None)
         lines = [l.strip() for l in raw.replace("\r", "").splitlines() if l.strip()]
@@ -1315,7 +1300,6 @@ async def on_doc(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text("❌ لا بطاقات صالحة في الملف.")
         return await bkee_run_bulk(update, u, cards)
 
-    # ═══ Shopify bulk ═══
     if st["step"] != "shopify_file":
         return
     site = st.get("site")
