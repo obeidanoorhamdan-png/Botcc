@@ -1,12 +1,14 @@
 """
 التحقق العملي من متجر Shopify: منتجات ← سلة ← checkout ← دفع مباشر.
++ التحقق من paymentMethodIdentifier / DirectPaymentGateway / stable_id
 متوافق مع البوت (يُستخدم في admin_panel / shops_admin / scraper).
 """
 
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -24,6 +26,7 @@ PAY_MARKERS = (
     "paymentmethodidentifier", "serialized-sessiontoken",
     "shopify-payment-button", "payment_method_identifier",
     "shopify-installments", "shop-pay-button",
+    "directpaymentgateway", "shopify_payments",
 )
 
 
@@ -48,14 +51,88 @@ def _base(reason: str, steps: List[str], ok: bool = False, **extra) -> Dict[str,
         "reason": reason,
         "product_count": 0,
         "has_direct_payment": False,
+        "has_direct_payment_gateway": False,
+        "has_pmi": False,
+        "has_session_token": False,
+        "has_stable_id": False,
         "price_min": 0,
         "price_max": 0,
         "currency": "USD",
         "sample_product": "",
         "steps": list(steps),
+        "gateway_gid": "",
+        "gateway_name": "",
     }
     d.update(extra)
     return d
+
+
+# ============================================================ استخراج tokens
+def _extract_tokens(html_body: str) -> Dict[str, Optional[str]]:
+    """يستخرج session_token, stable_id, pmi من HTML."""
+    body = html_body
+
+    # 1) session_token
+    session_token = None
+    for pat in (
+        r'name="serialized-sessionToken"\s+content="&quot;([^"]+)&quot;"',
+        r'"serialized-sessionToken"\s*:\s*"([^"]+)"',
+        r'name="serialized-sessionToken"\s+content="([^"]+)"',
+    ):
+        m = re.search(pat, body)
+        if m:
+            session_token = m.group(1)
+            break
+
+    # 2) stable_id / queue_token / pmi
+    def pick(key: str) -> Optional[str]:
+        for pat in (
+            rf'{key}&quot;:&quot;([^&]+)&quot;',
+            rf'"{key}"\s*:\s*"([^"]+)"',
+            rf'{key}":\s*"([^"]+)"',
+        ):
+            mm = re.search(pat, body)
+            if mm:
+                return mm.group(1)
+        return None
+
+    pmi = pick("paymentMethodIdentifier")
+    stable_id = pick("stableId")
+    queue_token = pick("queueToken")
+
+    # 3) DirectPaymentGateway
+    gateway_gid, gateway_name = extract_direct_payment_gateway(body)
+    if not pmi and gateway_gid:
+        pmi = gateway_gid
+
+    return {
+        "session_token": session_token,
+        "stable_id": stable_id,
+        "queue_token": queue_token,
+        "pmi": pmi,
+        "gateway_gid": gateway_gid,
+        "gateway_name": gateway_name,
+    }
+
+
+def extract_direct_payment_gateway(html: str) -> Tuple[Optional[str], Optional[str]]:
+    """يستخرج gid://shopify/DirectPaymentGateway/xxx من HTML."""
+    m = re.search(
+        r'gid://shopify/DirectPaymentGateway/(\d+)[^}]{0,200}?name&quot;:&quot;([^&]+)&quot;',
+        html,
+    )
+    if m:
+        return f"gid://shopify/DirectPaymentGateway/{m.group(1)}", m.group(2)
+    m = re.search(
+        r'gid://shopify/DirectPaymentGateway/(\d+)[^}]{0,200}?"name"\s*:\s*"([^"]+)"',
+        html,
+    )
+    if m:
+        return f"gid://shopify/DirectPaymentGateway/{m.group(1)}", m.group(2)
+    m = re.search(r'gid://shopify/DirectPaymentGateway/(\d+)', html)
+    if m:
+        return f"gid://shopify/DirectPaymentGateway/{m.group(1)}", "shopify_payments"
+    return None, None
 
 
 # ============================================================ الفحص الرئيسي
@@ -63,6 +140,7 @@ async def check_shop(url: str) -> Dict[str, Any]:
     """
     يعيد dict:
       ok, reason, product_count, has_direct_payment,
+      has_direct_payment_gateway, has_pmi, has_session_token, has_stable_id,
       price_min, price_max, currency, sample_product, steps
     """
     url = _norm(url)
@@ -195,12 +273,74 @@ async def check_shop(url: str) -> Dict[str, Any]:
                     currency=currency, sample_product=sample,
                 )
 
+            # ✨ جديد: التحقق من tokens (pmi, session_token, stable_id)
+            tokens = _extract_tokens(cr.text)
+            has_pmi = bool(tokens["pmi"])
+            has_session = bool(tokens["session_token"])
+            has_stable = bool(tokens["stable_id"])
+            has_gateway = bool(tokens["gateway_gid"])
+
+            steps.append(f"pmi: {'✅' if has_pmi else '❌'}")
+            steps.append(f"session_token: {'✅' if has_session else '❌'}")
+            steps.append(f"stable_id: {'✅' if has_stable else '❌'}")
+            if has_gateway:
+                steps.append(f"gateway: {tokens['gateway_gid'][:40]}")
+
+            # ❌ إذا pmi فارغ → المتجر غير مدعوم
+            if not has_pmi:
+                return _base(
+                    "No paymentMethodIdentifier & no DirectPaymentGateway",
+                    steps,
+                    price_min=min(prices), price_max=max(prices),
+                    currency=currency, sample_product=sample,
+                    has_direct_payment=True,
+                    has_direct_payment_gateway=has_gateway,
+                    has_pmi=False,
+                    has_session_token=has_session,
+                    has_stable_id=has_stable,
+                )
+
+            # ❌ إذا session_token فارغ → المتجر JS-only
+            if not has_session:
+                return _base(
+                    "No session_token (JS-only checkout)",
+                    steps,
+                    price_min=min(prices), price_max=max(prices),
+                    currency=currency, sample_product=sample,
+                    has_direct_payment=True,
+                    has_direct_payment_gateway=has_gateway,
+                    has_pmi=True,
+                    has_session_token=False,
+                    has_stable_id=has_stable,
+                )
+
+            # ❌ إذا stable_id فارغ → GraphQL سيفشل
+            if not has_stable:
+                return _base(
+                    "No stable_id (GraphQL will fail)",
+                    steps,
+                    price_min=min(prices), price_max=max(prices),
+                    currency=currency, sample_product=sample,
+                    has_direct_payment=True,
+                    has_direct_payment_gateway=has_gateway,
+                    has_pmi=True,
+                    has_session_token=True,
+                    has_stable_id=False,
+                )
+
+            # ✅ كل شيء موجود
             return _base(
                 "ok", steps, ok=True,
                 product_count=len(products),
                 has_direct_payment=True,
+                has_direct_payment_gateway=has_gateway,
+                has_pmi=True,
+                has_session_token=True,
+                has_stable_id=True,
                 price_min=min(prices), price_max=max(prices),
                 currency=currency, sample_product=sample,
+                gateway_gid=tokens["gateway_gid"] or "",
+                gateway_name=tokens["gateway_name"] or "",
             )
 
     except httpx.TimeoutException:
