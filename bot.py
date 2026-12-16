@@ -22,11 +22,11 @@ import shops_admin as SADM
 from engine import CREDIT, SUCCESS, ShopifyChecker, mask, parse_card
 
 # ═══════════════════════════════════════════════════════════════════
-#  BKEE CHECKER — Stripe Auth (cucciobeauty.co.uk)
+#  CUCCIOBEAUTY CHECKER — Stripe Auth (cucciobeauty.co.uk)
 #  المطور: @VT_TS  |  القناة: @Obeidachkbot
 # ═══════════════════════════════════════════════════════════════════
 try:
-    from bkee_checker import (
+    from cucciobeauty_checker import (
         Paymnt as stripe_check_card,
         classify_simple as stripe_classify,
         STRIPE_CREDIT,
@@ -333,7 +333,7 @@ async def stripe_run_single(update, u, card_raw):
     """تشغيل فحص Stripe Auth لبطاقة واحدة — مع proxy fallback."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text(
-            "❌ bkee_checker.py غير مربوط. أضف الملف في نفس مجلد bot.py.")
+            "❌ cucciobeauty_checker.py غير مربوط. أضف الملف في نفس مجلد bot.py.")
     if not await gate(update, u, 1):
         return
 
@@ -365,7 +365,7 @@ async def stripe_run_bulk(update, u, cards):
     """فحص كومبو Stripe Auth — مع proxy fallback."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text(
-            "❌ bkee_checker.py غير مربوط.")
+            "❌ cucciobeauty_checker.py غير مربوط.")
     if not cards:
         return await update.message.reply_text("❌ لا بطاقات صالحة.")
 
