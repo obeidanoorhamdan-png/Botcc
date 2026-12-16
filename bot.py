@@ -34,7 +34,6 @@ try:
     )
     STRIPE_AVAILABLE = True
 except ImportError as _e:
-    log.warning("stripe_checker.py غير موجود: %s", _e) if 'log' in dir() else None
     STRIPE_AVAILABLE = False
     STRIPE_CREDIT = "𝙊𝘽𝙀𝙄𝘿𝘼 ☠ Stripe Checker"
     STRIPE_CHANNEL = "@Obeidachkbot"
@@ -205,10 +204,29 @@ def format_card_result(card, r, bin_info, user_name, proxy_ok, gate_name):
 
 
 # ═══════════════════════════════════════════════════════════════════
-#  STRIPE — نتيجة + تشغيل
+#  STRIPE — نتيجة + BIN + تشغيل مع proxy fallback
 # ═══════════════════════════════════════════════════════════════════
-def stripe_build_result(card, result, elapsed, checker_name):
-    """بناء نتيجة Stripe بتنسيق HTML احترافي."""
+async def get_bin_info_async(card_num):
+    """BIN info — يستخدم bin_lookup إذا متاح."""
+    if bin_lookup is None:
+        return {"bank": "—", "country": "—", "flag": "🌍", "type": "—", "level": "—"}
+    try:
+        d = await bin_lookup.lookup(card_num[:6])
+        if d:
+            return {
+                "bank": d.get("bank", "—"),
+                "country": d.get("country", "—"),
+                "flag": d.get("country_flag") or d.get("flag", "🌍"),
+                "type": d.get("type", "—"),
+                "level": d.get("level", "—"),
+            }
+    except Exception:
+        pass
+    return {"bank": "—", "country": "—", "flag": "🌍", "type": "—", "level": "—"}
+
+
+async def stripe_build_result_async(card, result, elapsed, checker_name, proxy_ok=True):
+    """بناء نتيجة Stripe بتنسيق HTML احترافي مع BIN حقيقي."""
     if stripe_classify:
         status, icon = stripe_classify(result)
     else:
@@ -216,12 +234,12 @@ def stripe_build_result(card, result, elapsed, checker_name):
 
     card_num = card.split('|')[0] if '|' in card else card
     bin_prefix = card_num[:6]
-    bin_info = get_bin_info_global(card_num)
-    bank = bin_info.get('bank', 'Unknown Bank')
-    country = bin_info.get('country', 'Unknown')
+    bin_info = await get_bin_info_async(card_num)
+    bank = bin_info.get('bank', '—')
+    country = bin_info.get('country', '—')
     flag = bin_info.get('flag', '🌍')
-    card_type = bin_info.get('type', 'Unknown')
-    level = bin_info.get('level', 'Unknown')
+    card_type = bin_info.get('type', '—')
+    level = bin_info.get('level', '—')
 
     if status == "CHARGED":
         emoji, title = "💎", "CHARGED"
@@ -246,6 +264,7 @@ def stripe_build_result(card, result, elapsed, checker_name):
         f"<b>{'─' * 20}</b>\n"
         f"⏱️ <b>Time</b>  »  {elapsed}s\n"
         f"👤 <b>Checked by</b>: {html.escape(checker_name)}\n"
+        f"🌐 <b>Proxy</b>: {'Live 🟢' if proxy_ok else 'Direct 🔴'}\n"
         f"<b>{'─' * 20}</b>\n"
         f"📢 <b>Channel</b>: {STRIPE_CHANNEL}\n"
         f"👤 <b>Dev</b>: {STRIPE_DEV}\n"
@@ -253,16 +272,62 @@ def stripe_build_result(card, result, elapsed, checker_name):
     )
 
 
-def get_bin_info_global(card_num):
-    """BIN info — يستخدم bin_lookup إذا متاح، أو UNKNOWN_BIN."""
-    return {
-        "bank": "—", "country": "—", "flag": "🌍",
-        "type": "—", "level": "—",
-    }
+def _stripe_is_proxy_error(result: str) -> bool:
+    """هل نتيجة Stripe تعني فشل بروكسي؟"""
+    low = (result or "").lower()
+    return any(k in low for k in (
+        "proxy", "connect", "tunnel", "timeout", "refused",
+        "reset", "unreachable", "network", "aborted",
+    ))
+
+
+async def stripe_run_with_fallback(card_raw, u):
+    """
+    فحص Stripe مع تخطي البروكسي الميت.
+    يعيد: (result, proxy_ok)
+    """
+    rows = DB.proxies_of(u["tg_id"]) if DB.get_bool_setting("proxy_enabled", False) else []
+    used = set()
+    async with SEM:
+        for _ in range(min(PROXY_TRIES, len(rows))):
+            px = pick_proxy(rows, used)
+            if not px:
+                break
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.get_event_loop().run_in_executor(
+                        None, stripe_check_card, card_raw, px["url"]
+                    ),
+                    timeout=SINGLE_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                result = "Timeout ⚠️"
+            except Exception as e:
+                result = f"Error: {type(e).__name__}"
+
+            is_proxy_err = _stripe_is_proxy_error(result)
+            DB.report_proxy(px["id"], not is_proxy_err)
+
+            if not is_proxy_err:
+                return result, True
+
+        # fallback → direct
+        try:
+            result = await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(
+                    None, stripe_check_card, card_raw, None
+                ),
+                timeout=SINGLE_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            result = "Timeout ⚠️"
+        except Exception as e:
+            result = f"Error: {type(e).__name__}"
+        return result, False
 
 
 async def stripe_run_single(update, u, card_raw):
-    """تشغيل فحص Stripe لبطاقة واحدة."""
+    """تشغيل فحص Stripe لبطاقة واحدة — مع proxy fallback."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text(
             "❌ stripe_checker.py غير مربوط. أضف الملف في نفس مجلد bot.py.")
@@ -272,9 +337,6 @@ async def stripe_run_single(update, u, card_raw):
     tg = u["tg_id"]
     BUSY.add(tg)
     try:
-        proxies = DB.proxies_of(tg) if DB.get_bool_setting("proxy_enabled", False) else []
-        proxy = proxies[0]["url"] if proxies else None
-
         m = await update.message.reply_text(
             f"⏳ <b>Stripe Checking...</b>\n"
             f"🃏 <code>{html.escape(card_raw)}</code>\n"
@@ -283,13 +345,11 @@ async def stripe_run_single(update, u, card_raw):
             parse_mode=ParseMode.HTML)
 
         t0 = time.time()
-        result = await asyncio.get_event_loop().run_in_executor(
-            None, stripe_check_card, card_raw, proxy
-        )
+        result, proxy_ok = await stripe_run_with_fallback(card_raw, u)
         elapsed = round(time.time() - t0, 2)
         DB.add_usage(tg, 1)
         name = get_user_name(u)
-        text = stripe_build_result(card_raw, result, elapsed, name)
+        text = await stripe_build_result_async(card_raw, result, elapsed, name, proxy_ok)
         text += f"\n\n{quota_line(DB.get_user(tg))}"
         await m.edit_text(text, parse_mode=ParseMode.HTML,
                           reply_markup=kb_main(tg),
@@ -299,7 +359,7 @@ async def stripe_run_single(update, u, card_raw):
 
 
 async def stripe_run_bulk(update, u, cards):
-    """فحص كومبو Stripe."""
+    """فحص كومبو Stripe — مع proxy fallback."""
     if not STRIPE_AVAILABLE:
         return await update.message.reply_text(
             "❌ stripe_checker.py غير مربوط.")
@@ -325,9 +385,6 @@ async def stripe_run_bulk(update, u, cards):
         f"{progress_bar(0, total)} 0%\n⏱ بانتظار أول نتيجة...{note}",
         parse_mode=ParseMode.HTML)
 
-    proxies = DB.proxies_of(tg) if DB.get_bool_setting("proxy_enabled", False) else []
-    proxy = proxies[0]["url"] if proxies else None
-
     results = {"CHARGED": [], "DECLINED": [], "ERROR": [], "UNKNOWN": []}
     done = 0
     last = 0.0
@@ -336,14 +393,12 @@ async def stripe_run_bulk(update, u, cards):
     try:
         for i, card in enumerate(cards, 1):
             try:
-                result = await asyncio.get_event_loop().run_in_executor(
-                    None, stripe_check_card, card, proxy
-                )
+                result, proxy_ok = await stripe_run_with_fallback(card, u)
             except Exception as e:
-                result = f"Error: {type(e).__name__}"
+                result, proxy_ok = f"Error: {type(e).__name__}", False
 
             status, _ = stripe_classify(result) if stripe_classify else ("UNKNOWN", "❓")
-            results[status].append({"card": card, "result": result})
+            results[status].append({"card": card, "result": result, "proxy": proxy_ok})
             done += 1
             DB.add_usage(tg, 1)
 
@@ -375,9 +430,9 @@ async def stripe_run_bulk(update, u, cards):
     elapsed = int(time.time() - t0)
     summary = (
         f"<b>🔎 Stripe Combo — خلاصة</b> — {total}\n"
-        f"{ICONS.get('CHARGED', '💎')} CHARGED: <b>{len(results['CHARGED'])}</b>\n"
-        f"{ICONS.get('DECLINED', '❌')} DECLINED: <b>{len(results['DECLINED'])}</b>\n"
-        f"{ICONS.get('ERROR', '🛠')} ERROR: <b>{len(results['ERROR'])}</b>\n"
+        f"💎 CHARGED: <b>{len(results['CHARGED'])}</b>\n"
+        f"❌ DECLINED: <b>{len(results['DECLINED'])}</b>\n"
+        f"⚠️ ERROR: <b>{len(results['ERROR'])}</b>\n"
         f"❓ UNKNOWN: <b>{len(results['UNKNOWN'])}</b>\n"
         f"⏱️ {elapsed}s\n"
         f"<i>{STRIPE_CREDIT}</i>"
