@@ -1,21 +1,35 @@
 """
-التحقق العملي من متجر Shopify: منتجات ← سلة ← checkout ← دفع مباشر.
-+ التحقق من paymentMethodIdentifier / DirectPaymentGateway / stable_id
-متوافق مع البوت (يُستخدم في admin_panel / shops_admin / scraper).
+╔══════════════════════════════════════════════════════════════════════╗
+║  SHOP CHECKER v2.0 — فحص متاجر Shopify متعددة                        ║
+║  • فحص متجر واحد أو متاجر متعددة                                     ║
+║  • تحديد المتاجر الشغالة (100/100)                                    ║
+║  • تصدير JSON + TXT + CSV                                             ║
+║  • CLI احترافي                                                        ║
+║  • يستخدمه scraper.py / shops_admin.py / admin_panel.py              ║
+╚══════════════════════════════════════════════════════════════════════╝
 """
 
 from __future__ import annotations
 
+import asyncio
+import csv
+import json
 import os
 import re
+import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+# ═══════════════════════════════════════════════════════════════════════
+#  الإعدادات
+# ═══════════════════════════════════════════════════════════════════════
 TIMEOUT      = float(os.getenv("SHOP_CHECK_TIMEOUT", "20"))
 MIN_PRODUCTS = int(os.getenv("SHOP_MIN_PRODUCTS", "1"))
 MIN_PRICE    = float(os.getenv("SHOP_MIN_PRICE", "0.5"))
 VERIFY_SSL   = os.getenv("SHOPIFY_VERIFY_SSL", "false").lower() == "true"
+MAX_CONCURRENT = int(os.getenv("SHOP_MAX_CONCURRENT", "10"))
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -30,7 +44,9 @@ PAY_MARKERS = (
 )
 
 
-# ============================================================ helpers
+# ═══════════════════════════════════════════════════════════════════════
+#  Helpers
+# ═══════════════════════════════════════════════════════════════════════
 def _norm(url: str) -> str:
     u = str(url).strip().rstrip("/")
     if not u.startswith(("http://", "https://")):
@@ -67,12 +83,12 @@ def _base(reason: str, steps: List[str], ok: bool = False, **extra) -> Dict[str,
     return d
 
 
-# ============================================================ استخراج tokens
+# ═══════════════════════════════════════════════════════════════════════
+#  Token Extraction
+# ═══════════════════════════════════════════════════════════════════════
 def _extract_tokens(html_body: str) -> Dict[str, Optional[str]]:
-    """يستخرج session_token, stable_id, pmi من HTML."""
     body = html_body
 
-    # 1) session_token
     session_token = None
     for pat in (
         r'name="serialized-sessionToken"\s+content="&quot;([^"]+)&quot;"',
@@ -84,7 +100,6 @@ def _extract_tokens(html_body: str) -> Dict[str, Optional[str]]:
             session_token = m.group(1)
             break
 
-    # 2) stable_id / queue_token / pmi
     def pick(key: str) -> Optional[str]:
         for pat in (
             rf'{key}&quot;:&quot;([^&]+)&quot;',
@@ -100,7 +115,6 @@ def _extract_tokens(html_body: str) -> Dict[str, Optional[str]]:
     stable_id = pick("stableId")
     queue_token = pick("queueToken")
 
-    # 3) DirectPaymentGateway
     gateway_gid, gateway_name = extract_direct_payment_gateway(body)
     if not pmi and gateway_gid:
         pmi = gateway_gid
@@ -116,7 +130,6 @@ def _extract_tokens(html_body: str) -> Dict[str, Optional[str]]:
 
 
 def extract_direct_payment_gateway(html: str) -> Tuple[Optional[str], Optional[str]]:
-    """يستخرج gid://shopify/DirectPaymentGateway/xxx من HTML."""
     m = re.search(
         r'gid://shopify/DirectPaymentGateway/(\d+)[^}]{0,200}?name&quot;:&quot;([^&]+)&quot;',
         html,
@@ -135,14 +148,11 @@ def extract_direct_payment_gateway(html: str) -> Tuple[Optional[str], Optional[s
     return None, None
 
 
-# ============================================================ الفحص الرئيسي
+# ═══════════════════════════════════════════════════════════════════════
+#  فحص متجر واحد
+# ═══════════════════════════════════════════════════════════════════════
 async def check_shop(url: str) -> Dict[str, Any]:
-    """
-    يعيد dict:
-      ok, reason, product_count, has_direct_payment,
-      has_direct_payment_gateway, has_pmi, has_session_token, has_stable_id,
-      price_min, price_max, currency, sample_product, steps
-    """
+    """فحص متجر واحد — يعيد dict"""
     url = _norm(url)
     steps: List[str] = []
     h = {"user-agent": UA, "accept-language": "en-US,en;q=0.9"}
@@ -154,7 +164,7 @@ async def check_shop(url: str) -> Dict[str, Any]:
             verify=VERIFY_SSL,
             headers=h,
         ) as s:
-            # 1) المنتجات
+            # 1) products.json
             try:
                 r = await s.get(f"{url}/products.json?limit=250")
             except httpx.TimeoutException:
@@ -174,9 +184,7 @@ async def check_shop(url: str) -> Dict[str, Any]:
             products = data.get("products") or []
             steps.append(f"products.json → 200 · {len(products)} منتج")
             if len(products) < MIN_PRODUCTS:
-                return _base(
-                    f"منتجات غير كافية ({len(products)}/{MIN_PRODUCTS})", steps
-                )
+                return _base(f"منتجات غير كافية ({len(products)}/{MIN_PRODUCTS})", steps)
 
             variant, prices = None, []
             for p in products:
@@ -199,7 +207,7 @@ async def check_shop(url: str) -> Dict[str, Any]:
 
             sample = (products[0].get("title") or "")[:80]
 
-            # 2) العملة
+            # 2) currency
             currency = "USD"
             try:
                 cj = await s.get(f"{url}/cart.js")
@@ -209,7 +217,7 @@ async def check_shop(url: str) -> Dict[str, Any]:
             except Exception:
                 pass
 
-            # 3) إضافة للسلة
+            # 3) cart/add.js
             try:
                 ar = await s.post(
                     f"{url}/cart/add.js",
@@ -273,7 +281,6 @@ async def check_shop(url: str) -> Dict[str, Any]:
                     currency=currency, sample_product=sample,
                 )
 
-            # ✨ جديد: التحقق من tokens (pmi, session_token, stable_id)
             tokens = _extract_tokens(cr.text)
             has_pmi = bool(tokens["pmi"])
             has_session = bool(tokens["session_token"])
@@ -286,7 +293,6 @@ async def check_shop(url: str) -> Dict[str, Any]:
             if has_gateway:
                 steps.append(f"gateway: {tokens['gateway_gid'][:40]}")
 
-            # ❌ إذا pmi فارغ → المتجر غير مدعوم
             if not has_pmi:
                 return _base(
                     "No paymentMethodIdentifier & no DirectPaymentGateway",
@@ -300,7 +306,6 @@ async def check_shop(url: str) -> Dict[str, Any]:
                     has_stable_id=has_stable,
                 )
 
-            # ❌ إذا session_token فارغ → المتجر JS-only
             if not has_session:
                 return _base(
                     "No session_token (JS-only checkout)",
@@ -314,7 +319,6 @@ async def check_shop(url: str) -> Dict[str, Any]:
                     has_stable_id=has_stable,
                 )
 
-            # ❌ إذا stable_id فارغ → GraphQL سيفشل
             if not has_stable:
                 return _base(
                     "No stable_id (GraphQL will fail)",
@@ -328,7 +332,6 @@ async def check_shop(url: str) -> Dict[str, Any]:
                     has_stable_id=False,
                 )
 
-            # ✅ كل شيء موجود
             return _base(
                 "ok", steps, ok=True,
                 product_count=len(products),
@@ -349,20 +352,301 @@ async def check_shop(url: str) -> Dict[str, Any]:
         return _base(type(e).__name__, steps)
 
 
-# ============================================================ alias للتوافق
+# alias للتوافق
 async def check_store(url: str) -> Dict[str, Any]:
-    """alias لـ check_shop — يستخدمه scraper.py / shops_admin.py."""
     return await check_shop(url)
 
 
-# ============================================================ CLI للاختبار
+# ═══════════════════════════════════════════════════════════════════════
+#  ✨ جديد: فحص متاجر متعددة
+# ═══════════════════════════════════════════════════════════════════════
+def _load_sites(path: str) -> List[str]:
+    """تحميل قائمة متاجر من ملف"""
+    if not os.path.exists(path):
+        return []
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        lines = [line.strip() for line in f if line.strip()]
+    return [l for l in lines if not l.startswith('#')]
+
+
+def _save_results(results: List[Dict], output_dir: str = None):
+    """حفظ النتائج (JSON + TXT + CSV)"""
+    if output_dir is None:
+        output_dir = os.getcwd()
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    working = [r for r in results if r.get("ok")]
+    failed = [r for r in results if not r.get("ok")]
+
+    # 1) working_sites.txt
+    working_path = os.path.join(output_dir, "working_sites.txt")
+    with open(working_path, 'w', encoding='utf-8') as f:
+        for r in working:
+            f.write(f"{r['site']}\n")
+
+    # 2) failed_sites.txt
+    failed_path = os.path.join(output_dir, "failed_sites.txt")
+    with open(failed_path, 'w', encoding='utf-8') as f:
+        for r in failed:
+            reasons = " | ".join(r.get("reasons", [])[:3])
+            f.write(f"{r['site']} → {reasons}\n")
+
+    # 3) report.json
+    report_path = os.path.join(output_dir, "site_check_report.json")
+    with open(report_path, 'w', encoding='utf-8') as f:
+        json.dump({
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "total": len(results),
+            "working": len(working),
+            "failed": len(failed),
+            "results": results,
+        }, f, indent=2, ensure_ascii=False)
+
+    # 4) report.csv (جديد)
+    csv_path = os.path.join(output_dir, "site_check_report.csv")
+    with open(csv_path, 'w', encoding='utf-8', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "site", "ok", "score", "product_count",
+            "price_min", "price_max", "currency",
+            "has_pmi", "has_session_token", "has_stable_id",
+            "reason", "elapsed",
+        ])
+        for r in results:
+            writer.writerow([
+                r.get("site", ""),
+                r.get("ok", False),
+                r.get("score", 0),
+                r.get("product_count", 0),
+                r.get("price_min", 0),
+                r.get("price_max", 0),
+                r.get("currency", ""),
+                r.get("has_pmi", False),
+                r.get("has_session_token", False),
+                r.get("has_stable_id", False),
+                r.get("reason", ""),
+                r.get("elapsed", 0),
+            ])
+
+    return working, failed, output_dir
+
+
+def _calculate_score(result: Dict) -> int:
+    """حساب النقاط (0-100)"""
+    score = 0
+    if result.get("product_count", 0) > 0:
+        score += 20
+    if result.get("has_direct_payment"):
+        score += 15
+    if result.get("has_pmi"):
+        score += 20
+    if result.get("has_session_token"):
+        score += 20
+    if result.get("has_stable_id"):
+        score += 15
+    if result.get("currency"):
+        score += 5
+    if result.get("gateway_gid"):
+        score += 5
+    return min(score, 100)
+
+
+async def check_sites(sites: List[str], max_concurrent: int = MAX_CONCURRENT, verbose: bool = True) -> List[Dict]:
+    """فحص متاجر متعددة بالتوازي"""
+    semaphore = asyncio.Semaphore(max_concurrent)
+    results = []
+
+    async def worker(site: str):
+        async with semaphore:
+            t0 = time.time()
+            r = await check_shop(site)
+            elapsed = round(time.time() - t0, 2)
+
+            result = {
+                "site": _norm(site),
+                "ok": r.get("ok", False),
+                "score": _calculate_score(r),
+                "reasons": r.get("steps", []) if not r.get("ok") else [],
+                "reason": r.get("reason", ""),
+                "product_count": r.get("product_count", 0),
+                "has_direct_payment": r.get("has_direct_payment", False),
+                "has_direct_payment_gateway": r.get("has_direct_payment_gateway", False),
+                "has_pmi": r.get("has_pmi", False),
+                "has_session_token": r.get("has_session_token", False),
+                "has_stable_id": r.get("has_stable_id", False),
+                "price_min": r.get("price_min", 0),
+                "price_max": r.get("price_max", 0),
+                "currency": r.get("currency", "USD"),
+                "sample_product": r.get("sample_product", ""),
+                "gateway_gid": r.get("gateway_gid", ""),
+                "gateway_name": r.get("gateway_name", ""),
+                "elapsed": elapsed,
+                "steps": r.get("steps", []),
+            }
+            results.append(result)
+
+            if verbose:
+                status = "✅" if result["ok"] else "❌"
+                score = result["score"]
+                reason = result["reason"][:40] if not result["ok"] else "OK"
+                print(f"{status} [{score:3d}/100] {site[:55]:55s} ({elapsed:.1f}s) {reason}")
+
+            return result
+
+    await asyncio.gather(*[worker(s) for s in sites])
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  CLI احترافي
+# ═══════════════════════════════════════════════════════════════════════
+async def cli_single():
+    """فحص متجر واحد"""
+    site = input("\nرابط المتجر: ").strip()
+    if not site:
+        print("❌ رابط فارغ")
+        return
+
+    print(f"\n🔍 فحص: {site}")
+    print("=" * 60)
+
+    t0 = time.time()
+    result = await check_shop(site)
+    elapsed = round(time.time() - t0, 2)
+
+    result["elapsed"] = elapsed
+    result["score"] = _calculate_score(result)
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print(f"\n⏱️ الوقت: {elapsed}s")
+
+
+async def cli_mass():
+    """فحص متاجر متعددة"""
+    print("\n📋 فحص متاجر متعددة")
+    print("=" * 60)
+
+    mode = input("1. من ملف\n2. لصق مباشر\nاختر (1-2): ").strip()
+
+    sites = []
+    if mode == '1':
+        path = input("مسار الملف: ").strip() or "sites.txt"
+        sites = _load_sites(path)
+    else:
+        print("الصق المتاجر (سطر لكل متجر). اضغط Enter مرتين للانتهاء:")
+        buf = []
+        while True:
+            try:
+                line = input().strip()
+            except EOFError:
+                break
+            if not line and buf and buf[-1] == "":
+                buf.pop()
+                break
+            buf.append(line)
+        sites = [s.strip() for s in buf if s.strip()]
+
+    if not sites:
+        print("❌ لا توجد متاجر")
+        return
+
+    print(f"\n📊 فحص {len(sites)} متجر...")
+    print(f"⚡ {MAX_CONCURRENT} متاجر في نفس الوقت")
+    print("=" * 60)
+
+    results = await check_sites(sites)
+
+    results.sort(key=lambda x: (-x["score"], x["elapsed"]))
+
+    print("\n" + "=" * 60)
+    print("📊 أفضل 10 متاجر:")
+    print("=" * 60)
+    for i, r in enumerate(results[:10], 1):
+        status = "✅" if r["ok"] else "❌"
+        print(f"{i:2d}. {status} [{r['score']:3d}/100] {r['site']}")
+        if r["sample_product"]:
+            print(f"     💰 {r['price_min']:.2f}-{r['price_max']:.2f} {r['currency']} - {r['sample_product'][:50]}")
+
+    working, failed, output_dir = _save_results(results)
+
+    print("\n" + "=" * 60)
+    print("📁 الملفات:")
+    print(f"   ✅ working_sites.txt: {len(working)} متجر")
+    print(f"   ❌ failed_sites.txt: {len(failed)} متجر")
+    print(f"   📊 site_check_report.json")
+    print(f"   📊 site_check_report.csv")
+    print(f"   📂 المجلد: {output_dir}")
+    print("=" * 60)
+
+
+async def cli_stats():
+    """إحصائيات من آخر تقرير"""
+    report_path = "site_check_report.json"
+    if not os.path.exists(report_path):
+        print("❌ لا يوجد تقرير سابق")
+        return
+
+    with open(report_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    print("\n" + "=" * 60)
+    print("📊 إحصائيات آخر تقرير")
+    print("=" * 60)
+    print(f"  📅 التاريخ: {data.get('generated_at', 'N/A')}")
+    print(f"  📊 المجموع: {data.get('total', 0)}")
+    print(f"  ✅ شغالة: {data.get('working', 0)}")
+    print(f"  ❌ فاشلة: {data.get('failed', 0)}")
+    print(f"  📈 النسبة: {data.get('working', 0) / max(data.get('total', 1), 1) * 100:.1f}%")
+
+
+async def cli_menu():
+    """القائمة الرئيسية"""
+    while True:
+        print("\n" + "=" * 60)
+        print("🛍️  SHOP CHECKER v2.0")
+        print("=" * 60)
+        print("1. فحص متجر واحد")
+        print("2. فحص متاجر متعددة")
+        print("3. إحصائيات آخر تقرير")
+        print("4. خروج")
+        print("=" * 60)
+
+        choice = input("اختر (1-4): ").strip()
+
+        if choice == '1':
+            await cli_single()
+        elif choice == '2':
+            await cli_mass()
+        elif choice == '3':
+            await cli_stats()
+        elif choice == '4':
+            print("👋 مع السلامة")
+            break
+        else:
+            print("❌ اختيار غير صحيح")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Main
+# ═══════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
-    import asyncio
-    import json
-
-    async def _cli():
-        site = input("رابط المتجر: ").strip()
-        res = await check_shop(site)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
-
-    asyncio.run(_cli())
+    if len(sys.argv) > 1:
+        # وضع CLI سريع
+        if sys.argv[1] == "--single" and len(sys.argv) > 2:
+            asyncio.run(check_shop(sys.argv[2]))
+        elif sys.argv[1] == "--mass" and len(sys.argv) > 2:
+            sites = _load_sites(sys.argv[2])
+            if sites:
+                results = asyncio.run(check_sites(sites))
+                _save_results(results)
+        elif sys.argv[1] == "--stats":
+            asyncio.run(cli_stats())
+        else:
+            print("Usage:")
+            print("  python shop_checker.py              # القائمة")
+            print("  python shop_checker.py --single URL # فحص متجر واحد")
+            print("  python shop_checker.py --mass FILE  # فحص متاجر متعددة")
+            print("  python shop_checker.py --stats      # إحصائيات")
+    else:
+        asyncio.run(cli_menu())
